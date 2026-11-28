@@ -8,7 +8,7 @@ public:
 private:
  DYNAQAudioProcessor& audioProcessor; int selectedBand=0;
  juce::Slider frequency,gain,q; juce::ComboBox filterType,slopeType; juce::ToggleButton enabled;
- juce::Label freqLabel,gainLabel,qLabel,typeLabel,brandLabel,nameLabel;
+ juce::Label freqLabel,gainLabel,qLabel,typeLabel,slopeLabel,brandLabel,nameLabel;
  juce::Rectangle<int> graphBounds,graphArea;
  void timerCallback() override; float frequencyToX(float) const; float gainToY(float) const;
  float xToFrequency(float) const; float yToGain(float) const;
