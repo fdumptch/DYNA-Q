@@ -7,9 +7,9 @@ public:
  void paint(juce::Graphics&) override; void resized() override;
 private:
  DYNAQAudioProcessor& audioProcessor; int selectedBand=0;
- juce::Slider frequency,gain,q; juce::ComboBox filterType; juce::ToggleButton enabled;
+ juce::Slider frequency,gain,q; juce::ComboBox filterType,slopeType; juce::ToggleButton enabled;
  juce::Label freqLabel,gainLabel,qLabel,typeLabel,brandLabel,nameLabel;
- juce::Rectangle<int> graphArea;
+ juce::Rectangle<int> graphBounds,graphArea;
  void timerCallback() override; float frequencyToX(float) const; float gainToY(float) const;
  float xToFrequency(float) const; float yToGain(float) const;
  void selectBand(int); void syncControls();
