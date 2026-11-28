@@ -13,7 +13,7 @@ DYNAQAudioProcessorEditor::DYNAQAudioProcessorEditor(DYNAQAudioProcessor& p):Aud
  styleCombo(filterType);filterType.addItemList(DYNAQAudioProcessor::filterTypeNames,1);
  styleCombo(slopeType);slopeType.addItemList(DYNAQAudioProcessor::slopeNames,1);
  auto styleLabel=[this](juce::Label& l,const juce::String& name){addAndMakeVisible(l);l.setText(name,juce::dontSendNotification);l.setColour(juce::Label::textColourId,muted);l.setJustificationType(juce::Justification::centred);};
- styleLabel(typeLabel,"FILTER TYPE");styleLabel(qLabel,"Q");styleLabel(freqLabel,"FREQUENCY");styleLabel(gainLabel,"GAIN");
+ styleLabel(typeLabel,"FILTER TYPE");styleLabel(slopeLabel,"SLOPE");styleLabel(qLabel,"Q");styleLabel(freqLabel,"FREQUENCY");styleLabel(gainLabel,"GAIN");
  addAndMakeVisible(enabled);enabled.setButtonText("BAND ACTIVE");enabled.setColour(juce::ToggleButton::textColourId,text);
  frequency.onValueChange=[this]{audioProcessor.setBandFrequency(selectedBand,(float)frequency.getValue());};
  gain.onValueChange=[this]{audioProcessor.setBandGain(selectedBand,(float)gain.getValue());};
@@ -78,7 +78,7 @@ void DYNAQAudioProcessorEditor::paint(juce::Graphics& g){
  g.setColour(accent.withAlpha(0.95f));g.strokePath(curve,juce::PathStrokeType(2.2f));
  for(int b=0;b<DYNAQAudioProcessor::bandCount;++b){
   float x=frequencyToX(audioProcessor.getBandFrequency(b)),y=gainToY(audioProcessor.getBandGain(b));bool on=audioProcessor.getBandEnabled(b);
-  g.setColour(b==selectedBand?accent:(on?muted:muted.withAlpha(0.35f)));g.fillEllipse(x-6,y-6,12,12);g.setColour(bg);g.drawEllipse(x-6,y-6,12,12,1.5f);
+  g.setColour(b==selectedBand?accent:(on?accent.withAlpha(0.72f):muted.withAlpha(0.35f)));g.fillEllipse(x-6,y-6,12,12);g.setColour(bg);g.drawEllipse(x-6,y-6,12,12,1.5f);
   g.setColour(on?text:muted);g.setFont(10.0f);g.drawText(juce::String(b+1),(int)x-5,(int)y-23,10,13,juce::Justification::centred);
  }
 }
@@ -91,7 +91,7 @@ void DYNAQAudioProcessorEditor::resized(){
  auto place=[&](juce::Slider& s,juce::Label& l,int i){auto r=controls.withX(controls.getX()+i*w).withWidth(w);l.setBounds(r.removeFromTop(18));s.setBounds(r.reduced(6,0));};
  place(frequency,freqLabel,0);place(gain,gainLabel,1);place(q,qLabel,2);
  auto typeArea=controls.withX(controls.getX()+3*w).withWidth(w);typeLabel.setBounds(typeArea.removeFromTop(18));filterType.setBounds(typeArea.reduced(5,24).withHeight(28));
- auto slopeArea=controls.withX(controls.getX()+4*w).withWidth(w);slopeType.setBounds(slopeArea.reduced(5,24).withHeight(28));
+ auto slopeArea=controls.withX(controls.getX()+4*w).withWidth(w);slopeLabel.setBounds(slopeArea.removeFromTop(18));slopeType.setBounds(slopeArea.reduced(5,6).withHeight(28));
  enabled.setBounds(controls.getX()+5*w+4,controls.getY()+30,w-8,30);
 }
 void DYNAQAudioProcessorEditor::mouseDown(const juce::MouseEvent& e){
