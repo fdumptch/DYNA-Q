@@ -5,7 +5,7 @@
 class DYNAQAudioProcessor final : public juce::AudioProcessor {
 public:
  static constexpr int bandCount=8;
- static const juce::StringArray filterTypeNames;
+ static const juce::StringArray filterTypeNames; static const juce::StringArray slopeNames;
  DYNAQAudioProcessor(); ~DYNAQAudioProcessor() override=default;
  void prepareToPlay(double,int) override; void releaseResources() override {}
  bool isBusesLayoutSupported(const BusesLayout&) const override;
@@ -21,12 +21,12 @@ public:
  juce::AudioProcessorValueTreeState parameters;
  void setBandFrequency(int,float); void setBandGain(int,float); float getBandFrequency(int) const;
  float getBandGain(int) const; bool getBandEnabled(int) const; void setBandEnabled(int,bool);
- void setBandQ(int,float); float getBandQ(int) const; void setBandType(int,int); int getBandType(int) const;
+ void setBandQ(int,float); float getBandQ(int) const; void setBandType(int,int); int getBandType(int) const; void setBandSlope(int,int); int getBandSlope(int) const;
 private:
  using Filter=juce::dsp::IIR::Filter<float>;
- std::array<std::array<Filter,2>,bandCount> filters;
+ std::array<std::array<std::array<Filter,2>,2>,bandCount> filters;
  std::array<float,bandCount> lastFrequency{},lastGain{},lastQ{};
- std::array<int,bandCount> lastType{};
+ std::array<int,bandCount> lastType{},lastSlope{};
  double currentSampleRate=44100.0;
  void updateFilters(); static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
  JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(DYNAQAudioProcessor)
