@@ -29,7 +29,7 @@ void DYNAQAudioProcessor::updateFilters(){
    case 2:c=juce::dsp::IIR::Coefficients<float>::makeHighShelf(currentSampleRate,f,q,juce::Decibels::decibelsToGain(g));break;
    case 3:c=juce::dsp::IIR::Coefficients<float>::makeLowPass(currentSampleRate,f,q);break;
    case 4:c=juce::dsp::IIR::Coefficients<float>::makeHighPass(currentSampleRate,f,q);break;
-   case 5:c=juce::dsp::IIR::Coefficients<float>::makeNotchFilter(currentSampleRate,f,q);break;
+   case 5:c=juce::dsp::IIR::Coefficients<float>::makeNotch(currentSampleRate,f,q);break;
    case 6:c=juce::dsp::IIR::Coefficients<float>::makeBandPass(currentSampleRate,f,q);break;
    default:c=juce::dsp::IIR::Coefficients<float>::makePeakFilter(currentSampleRate,f,q,juce::Decibels::decibelsToGain(g));break;
   }
