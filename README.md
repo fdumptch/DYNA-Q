@@ -32,3 +32,5 @@ GitHub Actions runs a Linux VST3 configure/build on pushes and pull requests tar
 
 ## Validation status
 The source has been recovered and the previously missing `createEditor()` implementation has been added. A local configure attempt in the ChatGPT working environment could not download JUCE because outbound DNS/network access to GitHub is unavailable. The project is **not yet build-verified**; use the GitHub Actions result as the next compilation check. Host compatibility, audio behaviour and macOS builds still require validation.
+
+DYNA-Q is provided as-is, without any guarantee of functionality, ongoing maintenance or support. The author is under no obligation to respond to questions, bug reports, feature requests or requests for assistance.
