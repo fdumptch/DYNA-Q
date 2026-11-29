@@ -11,9 +11,9 @@ constexpr float minHz = 20.0f, maxHz = 20000.0f, minDb = -18.0f, maxDb = 18.0f;
 DYNAQAudioProcessorEditor::DYNAQAudioProcessorEditor(DYNAQAudioProcessor& p)
     : AudioProcessorEditor(&p), audioProcessor(p)
 {
-    setSize(1000, 650);
+    setSize(1000, 760);
     setResizable(true, true);
-    setResizeLimits(800, 560, 1800, 1200);
+    setResizeLimits(800, 680, 1800, 1400);
 
     auto setupSlider = [this](juce::Slider& slider, juce::Label& label, const juce::String& name, double low, double high, double step)
     {
@@ -39,6 +39,20 @@ DYNAQAudioProcessorEditor::DYNAQAudioProcessorEditor(DYNAQAudioProcessor& p)
     outputGain.setValue(audioProcessor.getOutputGain(), juce::dontSendNotification);
     frequency.setSkewFactorFromMidPoint(1000.0);
 
+    setupSlider(dynThreshold, dynThresholdLabel, "THRESHOLD", -60.0, 0.0, 0.1);
+    setupSlider(dynRange, dynRangeLabel, "RANGE", 0.0, 18.0, 0.1);
+    setupSlider(dynAttack, dynAttackLabel, "ATTACK", 0.1, 100.0, 0.1);
+    setupSlider(dynRelease, dynReleaseLabel, "RELEASE", 10.0, 1000.0, 0.1);
+    for (auto* slider : { &dynThreshold, &dynRange, &dynAttack, &dynRelease })
+    {
+        slider->setSliderStyle(juce::Slider::LinearHorizontal);
+        slider->setTextBoxStyle(juce::Slider::TextBoxBelow, false, 72, 19);
+    }
+    dynThreshold.setTextValueSuffix(" dB");
+    dynRange.setTextValueSuffix(" dB");
+    dynAttack.setTextValueSuffix(" ms");
+    dynRelease.setTextValueSuffix(" ms");
+
     addAndMakeVisible(filterType);
     filterType.addItemList(DYNAQAudioProcessor::filterTypeNames, 1);
     filterType.setColour(juce::ComboBox::backgroundColourId, panel);
@@ -51,6 +65,13 @@ DYNAQAudioProcessorEditor::DYNAQAudioProcessorEditor(DYNAQAudioProcessor& p)
     slopeType.setColour(juce::ComboBox::textColourId, text);
     slopeType.setColour(juce::ComboBox::outlineColourId, grid);
 
+    addAndMakeVisible(dynDirection);
+    dynDirection.addItem("Downward", 1);
+    dynDirection.addItem("Upward", 2);
+    dynDirection.setColour(juce::ComboBox::backgroundColourId, panel);
+    dynDirection.setColour(juce::ComboBox::textColourId, text);
+    dynDirection.setColour(juce::ComboBox::outlineColourId, grid);
+
     auto setupLabel = [this](juce::Label& label, const juce::String& caption)
     {
         addAndMakeVisible(label);
@@ -60,10 +81,14 @@ DYNAQAudioProcessorEditor::DYNAQAudioProcessorEditor(DYNAQAudioProcessor& p)
     };
     setupLabel(typeLabel, "FILTER TYPE");
     setupLabel(slopeLabel, "SLOPE");
+    setupLabel(dynSectionLabel, "DYNAMIC EQ");
 
     addAndMakeVisible(enabled);
     enabled.setButtonText("BAND ACTIVE");
     enabled.setColour(juce::ToggleButton::textColourId, text);
+    addAndMakeVisible(dynEnabled);
+    dynEnabled.setButtonText("DYNAMIC ON");
+    dynEnabled.setColour(juce::ToggleButton::textColourId, text);
 
     auto setupActionButton = [this](juce::Button& button, const juce::String& caption)
     {
@@ -94,6 +119,12 @@ DYNAQAudioProcessorEditor::DYNAQAudioProcessorEditor(DYNAQAudioProcessor& p)
     filterType.onChange = [this] { if (filterType.getSelectedId() > 0) audioProcessor.setBandType(selectedBand, filterType.getSelectedItemIndex()); syncControls(); };
     slopeType.onChange = [this] { if (slopeType.getSelectedId() > 0) audioProcessor.setBandSlope(selectedBand, slopeType.getSelectedItemIndex()); repaint(graphArea); };
     enabled.onClick = [this] { audioProcessor.setBandEnabled(selectedBand, enabled.getToggleState()); repaint(graphArea); };
+    dynEnabled.onClick = [this] { audioProcessor.setBandDynamicEnabled(selectedBand, dynEnabled.getToggleState()); };
+    dynThreshold.onValueChange = [this] { audioProcessor.setBandDynamicValue(selectedBand, "dynThreshold", (float) dynThreshold.getValue()); };
+    dynRange.onValueChange = [this] { audioProcessor.setBandDynamicValue(selectedBand, "dynRange", (float) dynRange.getValue()); };
+    dynAttack.onValueChange = [this] { audioProcessor.setBandDynamicValue(selectedBand, "dynAttack", (float) dynAttack.getValue()); };
+    dynRelease.onValueChange = [this] { audioProcessor.setBandDynamicValue(selectedBand, "dynRelease", (float) dynRelease.getValue()); };
+    dynDirection.onChange = [this] { if (dynDirection.getSelectedId() > 0) audioProcessor.setBandDynamicDirection(selectedBand, dynDirection.getSelectedItemIndex()); };
     aButton.onClick = [this] { audioProcessor.selectAB(0); syncControls(); repaint(graphArea); };
     bButton.onClick = [this] { audioProcessor.selectAB(1); syncControls(); repaint(graphArea); };
     copyAToBButton.onClick = [this] { audioProcessor.copyAB(0, 1); syncControls(); repaint(graphArea); };
@@ -129,9 +160,43 @@ void DYNAQAudioProcessorEditor::syncControls()
     filterType.setSelectedItemIndex(audioProcessor.getBandType(selectedBand), juce::dontSendNotification);
     slopeType.setSelectedItemIndex(audioProcessor.getBandSlope(selectedBand), juce::dontSendNotification);
     enabled.setToggleState(audioProcessor.getBandEnabled(selectedBand), juce::dontSendNotification);
-    const bool isPass = audioProcessor.getBandType(selectedBand) == 3 || audioProcessor.getBandType(selectedBand) == 4;
+    dynEnabled.setToggleState(audioProcessor.getBandDynamicEnabled(selectedBand), juce::dontSendNotification);
+    dynThreshold.setValue(audioProcessor.getBandDynamicValue(selectedBand, "dynThreshold"), juce::dontSendNotification);
+    dynRange.setValue(audioProcessor.getBandDynamicValue(selectedBand, "dynRange"), juce::dontSendNotification);
+    dynAttack.setValue(audioProcessor.getBandDynamicValue(selectedBand, "dynAttack"), juce::dontSendNotification);
+    dynRelease.setValue(audioProcessor.getBandDynamicValue(selectedBand, "dynRelease"), juce::dontSendNotification);
+    dynDirection.setSelectedItemIndex(audioProcessor.getBandDynamicDirection(selectedBand), juce::dontSendNotification);
+    const int selectedType = audioProcessor.getBandType(selectedBand);
+    const bool isPass = selectedType == 3 || selectedType == 4;
+    const bool supportsDynamic = selectedType == 0; // Dynamic processing currently supports Bell filters.
     slopeType.setEnabled(isPass);
     gain.setEnabled(bandHasGainControl(selectedBand));
+    dynEnabled.setEnabled(supportsDynamic);
+    dynThreshold.setEnabled(supportsDynamic);
+    dynRange.setEnabled(supportsDynamic);
+    dynAttack.setEnabled(supportsDynamic);
+    dynRelease.setEnabled(supportsDynamic);
+    dynDirection.setEnabled(supportsDynamic);
+
+    // Make the entire section visibly inactive on non-Bell filters.
+    const float dynamicAlpha = supportsDynamic ? 1.0f : 0.35f;
+    dynEnabled.setAlpha(dynamicAlpha);
+    dynThreshold.setAlpha(dynamicAlpha);
+    dynRange.setAlpha(dynamicAlpha);
+    dynAttack.setAlpha(dynamicAlpha);
+    dynRelease.setAlpha(dynamicAlpha);
+    dynDirection.setAlpha(dynamicAlpha);
+    dynThresholdLabel.setAlpha(dynamicAlpha);
+    dynRangeLabel.setAlpha(dynamicAlpha);
+    dynAttackLabel.setAlpha(dynamicAlpha);
+    dynReleaseLabel.setAlpha(dynamicAlpha);
+
+    dynSectionLabel.setText(supportsDynamic ? "DYNAMIC EQ" : "DYNAMIC EQ — BELL FILTER ONLY",
+                            juce::dontSendNotification);
+    dynSectionLabel.setColour(juce::Label::textColourId,
+                              supportsDynamic ? accent : muted);
+    dynSectionLabel.setAlpha(supportsDynamic ? 1.0f : 0.55f);
+    dynSectionLabel.setTooltip("Dynamic EQ is currently available on Bell filters only.");
 }
 
 bool DYNAQAudioProcessorEditor::bandHasGainControl(int band) const
@@ -357,10 +422,11 @@ void DYNAQAudioProcessorEditor::resized()
     meterArea = header.reduced(8, 3);
 
     area.removeFromTop(12);
-    auto graphBounds = area.removeFromTop((int) (area.getHeight() * 0.68f));
+    auto graphBounds = area.removeFromTop((int) (area.getHeight() * 0.58f));
     graphArea = graphBounds.withTrimmedLeft(54).withTrimmedRight(12).withTrimmedTop(8).withTrimmedBottom(23);
-    area.removeFromTop(13);
+    area.removeFromTop(10);
     auto controls = area;
+
     auto abRow = controls.removeFromTop(28);
     const int abGap = 6;
     int x = abRow.getX();
@@ -370,25 +436,51 @@ void DYNAQAudioProcessorEditor::resized()
     copyBToAButton.setBounds(x, abRow.getY(), 104, 26); x += 104 + abGap;
     bypassButton.setBounds(x, abRow.getY(), 86, 26);
     headroomLabel.setBounds(x + 94, abRow.getY(), 190, 30);
-    controls.removeFromTop(5);
-    const int columnWidth = controls.getWidth() / 7;
+
+    controls.removeFromTop(4);
+    auto staticRow = controls.removeFromTop(78);
+    const int columnWidth = staticRow.getWidth() / 7;
     auto placeSlider = [&](juce::Slider& slider, juce::Label& label, int column)
     {
-        auto bounds = controls.withX(controls.getX() + column * columnWidth).withWidth(columnWidth);
+        auto bounds = staticRow.withX(staticRow.getX() + column * columnWidth).withWidth(columnWidth);
         label.setBounds(bounds.removeFromTop(17));
         slider.setBounds(bounds.reduced(5, 0));
     };
     placeSlider(frequency, freqLabel, 0);
     placeSlider(gain, gainLabel, 1);
     placeSlider(q, qLabel, 2);
-    auto typeBounds = controls.withX(controls.getX() + 3 * columnWidth).withWidth(columnWidth);
+
+    auto typeBounds = staticRow.withX(staticRow.getX() + 3 * columnWidth).withWidth(columnWidth);
     typeLabel.setBounds(typeBounds.removeFromTop(17));
     filterType.setBounds(typeBounds.reduced(5, 18).withHeight(28));
-    auto slopeBounds = controls.withX(controls.getX() + 4 * columnWidth).withWidth(columnWidth);
+
+    auto slopeBounds = staticRow.withX(staticRow.getX() + 4 * columnWidth).withWidth(columnWidth);
     slopeLabel.setBounds(slopeBounds.removeFromTop(17));
     slopeType.setBounds(slopeBounds.reduced(5, 18).withHeight(28));
-    enabled.setBounds(controls.getX() + 5 * columnWidth + 4, controls.getY() + 26, columnWidth - 8, 30);
+
+    enabled.setBounds(staticRow.getX() + 5 * columnWidth + 4, staticRow.getY() + 25, columnWidth - 8, 30);
     placeSlider(outputGain, outputGainLabel, 6);
+
+    controls.removeFromTop(2);
+    auto dynamicHeading = controls.removeFromTop(18);
+    dynSectionLabel.setBounds(dynamicHeading);
+
+    auto dynamicRow = controls;
+    const int dynamicColumnWidth = dynamicRow.getWidth() / 6;
+    auto placeDynamicSlider = [&](juce::Slider& slider, juce::Label& label, int column)
+    {
+        auto bounds = dynamicRow.withX(dynamicRow.getX() + column * dynamicColumnWidth).withWidth(dynamicColumnWidth);
+        label.setBounds(bounds.removeFromTop(17));
+        slider.setBounds(bounds.reduced(5, 0));
+    };
+
+    dynEnabled.setBounds(dynamicRow.getX() + 3, dynamicRow.getY() + 25, dynamicColumnWidth - 6, 30);
+    placeDynamicSlider(dynThreshold, dynThresholdLabel, 1);
+    placeDynamicSlider(dynRange, dynRangeLabel, 2);
+    placeDynamicSlider(dynAttack, dynAttackLabel, 3);
+    placeDynamicSlider(dynRelease, dynReleaseLabel, 4);
+    dynDirection.setBounds(dynamicRow.getX() + 5 * dynamicColumnWidth + 5,
+                            dynamicRow.getY() + 30, dynamicColumnWidth - 10, 28);
 }
 
 void DYNAQAudioProcessorEditor::mouseDown(const juce::MouseEvent& event)

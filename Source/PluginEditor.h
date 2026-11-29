@@ -16,10 +16,13 @@ private:
     juce::Point<float> dragOrigin;
     float dragStartFrequency = 1000.0f, dragStartGain = 0.0f;
     juce::Slider frequency, gain, q, outputGain;
-    juce::ComboBox filterType, slopeType;
-    juce::ToggleButton enabled, bypassButton;
+    juce::Slider dynThreshold, dynRange, dynAttack, dynRelease;
+    juce::ComboBox filterType, slopeType, dynDirection;
+    juce::ToggleButton enabled, dynEnabled, bypassButton;
     juce::TextButton aButton, bButton, copyAToBButton, copyBToAButton;
-    juce::Label freqLabel, gainLabel, qLabel, outputGainLabel, typeLabel, slopeLabel, brandLabel, nameLabel, headroomLabel;
+    juce::Label freqLabel, gainLabel, qLabel, outputGainLabel, typeLabel, slopeLabel;
+    juce::Label dynSectionLabel, dynThresholdLabel, dynRangeLabel, dynAttackLabel, dynReleaseLabel;
+    juce::Label brandLabel, nameLabel, headroomLabel;
     juce::Rectangle<int> graphArea, meterArea;
     std::array<float, 2> displayedInputPeak {{ 0.0f, 0.0f }};
     std::array<float, 2> displayedOutputPeak {{ 0.0f, 0.0f }};

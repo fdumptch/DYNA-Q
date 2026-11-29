@@ -41,6 +41,12 @@ public:
     float getBandGain(int) const;
     bool getBandEnabled(int) const;
     void setBandEnabled(int, bool);
+    float getBandDynamicValue(int, const juce::String& suffix) const;
+    void setBandDynamicValue(int, const juce::String& suffix, float value);
+    bool getBandDynamicEnabled(int) const;
+    void setBandDynamicEnabled(int, bool);
+    int getBandDynamicDirection(int) const;
+    void setBandDynamicDirection(int, int);
     void setBandQ(int, float);
     float getBandQ(int) const;
     void setBandType(int, int);
@@ -48,6 +54,7 @@ public:
     void setBandSlope(int, int);
     int getBandSlope(int) const;
     float getBandMagnitudeDb(int band, float frequencyHz) const;
+    float getBandDynamicGainDb(int band) const;
     float getAnalyserDbForFrequency(float frequencyHz) const;
     void setOutputGain(float gainDb);
     float getOutputGain() const;
@@ -65,6 +72,12 @@ private:
     using Coefficients = juce::dsp::IIR::Coefficients<float>;
     // [bank][band][channel][stage]
     std::array<std::array<std::array<std::array<Filter, 2>, 2>, bandCount>, 2> filters;
+    // Independent detector filters: [bank][band][channel].
+    std::array<std::array<std::array<Filter, 2>, bandCount>, 2> detectorFilters;
+    std::array<std::array<float, bandCount>, 2> detectorEnvelope {};
+    std::array<std::array<std::atomic<float>, bandCount>, 2> dynamicGainDisplay {};
+    std::array<std::array<juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear>, bandCount>, 2> dynamicGainSmoothed;
+    std::array<std::array<float, bandCount>, 2> lastDetectorFrequency {}, lastDetectorQ {};
     std::array<std::array<float, bandCount>, 2> lastFrequency {}, lastGain {}, lastQ {};
     std::array<std::array<int, bandCount>, 2> lastType {}, lastSlope {};
     std::array<juce::AudioBuffer<float>, 2> bankBuffers;
@@ -91,7 +104,7 @@ private:
 
     void pushAnalyserSamples(const juce::AudioBuffer<float>& buffer);
     void updateFilters();
-    std::array<float, 6> makeBandCoefficientArray(int bank, int band, int stage) const;
+    std::array<float, 6> makeBandCoefficientArray(int bank, int band, int stage, float gainDb) const;
     Coefficients::Ptr makeBandCoefficients(int bank, int band, int stage) const;
     float getOutputGainForBank(int bank) const;
     float getBandFrequencyForBank(int bank, int band) const;
