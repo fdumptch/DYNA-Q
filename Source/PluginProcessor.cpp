@@ -90,9 +90,17 @@ void DYNAQAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
         lastQ[(size_t) bank].fill(-1.0f);
         lastType[(size_t) bank].fill(-1);
         lastSlope[(size_t) bank].fill(-1);
+        const std::array<float, 6> identity { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
         for (auto& band : filters[(size_t) bank])
             for (auto& channel : band)
-                for (auto& stage : channel) { stage.reset(); stage.prepare(spec); }
+                for (auto& stage : channel)
+                {
+                    // Allocate each stage's coefficient object before audio processing.
+                    // Every channel and stage owns a separate object.
+                    stage.coefficients = *new Coefficients(identity);
+                    stage.reset();
+                    stage.prepare(spec);
+                }
     }
     updateFilters();
 }
@@ -128,6 +136,59 @@ DYNAQAudioProcessor::Coefficients::Ptr DYNAQAudioProcessor::makeBandCoefficients
     }
 }
 
+
+std::array<float, 6> DYNAQAudioProcessor::makeBandCoefficientArray(int bank, int band, int stage) const
+{
+    using ArrayCoeffs = juce::dsp::IIR::ArrayCoefficients<float>;
+
+    const float frequency = juce::jlimit(10.0f, float(currentSampleRate * 0.49), getBandFrequencyForBank(bank, band));
+    const float gain = getBandGainForBank(bank, band);
+    const float qValue = getBandQForBank(bank, band);
+    const int type = getBandTypeForBank(bank, band);
+    const int slope = getBandSlopeForBank(bank, band);
+
+    // Keep every filter at order two. First-order responses are padded with
+    // zero second-order terms, so changing slope never changes filter order.
+    if ((type == 3 || type == 4) && slope == 0)
+    {
+        const auto firstOrder = type == 3
+            ? ArrayCoeffs::makeFirstOrderLowPass(currentSampleRate, frequency)
+            : ArrayCoeffs::makeFirstOrderHighPass(currentSampleRate, frequency);
+
+        return { firstOrder[0], firstOrder[1], 0.0f,
+                 firstOrder[2], firstOrder[3], 0.0f };
+    }
+
+    if ((type == 3 || type == 4) && slope == 2)
+    {
+        const float stageQ = stage == 0 ? 0.5411961f : 1.306563f;
+        return type == 3
+            ? ArrayCoeffs::makeLowPass(currentSampleRate, frequency, stageQ)
+            : ArrayCoeffs::makeHighPass(currentSampleRate, frequency, stageQ);
+    }
+
+    switch (type)
+    {
+        case 1:
+            return ArrayCoeffs::makeLowShelf(currentSampleRate, frequency, qValue,
+                                              juce::Decibels::decibelsToGain(gain));
+        case 2:
+            return ArrayCoeffs::makeHighShelf(currentSampleRate, frequency, qValue,
+                                               juce::Decibels::decibelsToGain(gain));
+        case 3:
+            return ArrayCoeffs::makeLowPass(currentSampleRate, frequency, qValue);
+        case 4:
+            return ArrayCoeffs::makeHighPass(currentSampleRate, frequency, qValue);
+        case 5:
+            return ArrayCoeffs::makeNotch(currentSampleRate, frequency, qValue);
+        case 6:
+            return ArrayCoeffs::makeBandPass(currentSampleRate, frequency, qValue);
+        default:
+            return ArrayCoeffs::makePeakFilter(currentSampleRate, frequency, qValue,
+                                                juce::Decibels::decibelsToGain(gain));
+    }
+}
+
 void DYNAQAudioProcessor::updateFilters()
 {
     for (int bank = 0; bank < 2; ++bank)
@@ -139,8 +200,13 @@ void DYNAQAudioProcessor::updateFilters()
             if (f == lastFrequency[s][b] && g == lastGain[s][b] && qValue == lastQ[s][b] && type == lastType[s][b] && slope == lastSlope[s][b]) continue;
             for (int stage = 0; stage < 2; ++stage)
             {
-                auto coefficients = makeBandCoefficients(bank, band, stage);
-                for (auto& channel : filters[s][b]) channel[(size_t) stage].coefficients = coefficients;
+                const auto values = makeBandCoefficientArray(bank, band, stage);
+                for (auto& channel : filters[s][b])
+                {
+                    auto& coefficients = channel[(size_t) stage].coefficients;
+                    jassert(coefficients != nullptr);
+                    *coefficients = values;
+                }
             }
             lastFrequency[s][b] = f; lastGain[s][b] = g; lastQ[s][b] = qValue; lastType[s][b] = type; lastSlope[s][b] = slope;
         }
@@ -215,7 +281,8 @@ void DYNAQAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         {
             auto& work = bankBuffers[(size_t) bank];
             for (int channel = 0; channel < channels; ++channel) work.copyFrom(channel, 0, dryBuffer, channel, 0, numSamples);
-            juce::dsp::AudioBlock<float> block(work);
+            juce::dsp::AudioBlock<float> fullBlock(work);
+            auto block = fullBlock.getSubBlock(0, (size_t) numSamples);
             for (int band = 0; band < bandCount; ++band)
                 if (getBandEnabledForBank(bank, band))
                     for (int channel = 0; channel < channels; ++channel)

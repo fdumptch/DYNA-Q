@@ -91,6 +91,7 @@ private:
 
     void pushAnalyserSamples(const juce::AudioBuffer<float>& buffer);
     void updateFilters();
+    std::array<float, 6> makeBandCoefficientArray(int bank, int band, int stage) const;
     Coefficients::Ptr makeBandCoefficients(int bank, int band, int stage) const;
     float getOutputGainForBank(int bank) const;
     float getBandFrequencyForBank(int bank, int band) const;
