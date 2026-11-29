@@ -1,110 +1,469 @@
 #include "PluginEditor.h"
-namespace { const juce::Colour bg(0xff11151b),panel(0xff191f28),grid(0xff303946),accent(0xffe2a34b),text(0xffe9edf2),muted(0xff8994a3); }
-DYNAQAudioProcessorEditor::DYNAQAudioProcessorEditor(DYNAQAudioProcessor& p):AudioProcessorEditor(&p),audioProcessor(p){
- setSize(900,570); setResizable(true,true); setResizeLimits(720,520,1600,1200);
- auto setup=[this](juce::Slider& s,juce::Label& l,const juce::String& name,double lo,double hi,double step){
-  addAndMakeVisible(s);s.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);s.setTextBoxStyle(juce::Slider::TextBoxBelow,false,76,20);s.setRange(lo,hi,step);
-  s.setColour(juce::Slider::rotarySliderFillColourId,accent);s.setColour(juce::Slider::thumbColourId,text);s.setColour(juce::Slider::textBoxTextColourId,text);s.setColour(juce::Slider::textBoxBackgroundColourId,panel);
-  addAndMakeVisible(l);l.setText(name,juce::dontSendNotification);l.setColour(juce::Label::textColourId,muted);l.setJustificationType(juce::Justification::centred);
- };
- setup(frequency,freqLabel,"FREQUENCY",20,20000,1);setup(gain,gainLabel,"GAIN",-18,18,0.01);setup(q,qLabel,"Q",0.1,12,0.001);
- frequency.setSkewFactorFromMidPoint(1000.0);
- auto styleCombo=[this](juce::ComboBox& box){addAndMakeVisible(box);box.setColour(juce::ComboBox::backgroundColourId,panel);box.setColour(juce::ComboBox::textColourId,text);box.setColour(juce::ComboBox::outlineColourId,grid);};
- styleCombo(filterType);filterType.addItemList(DYNAQAudioProcessor::filterTypeNames,1);
- styleCombo(slopeType);slopeType.addItemList(DYNAQAudioProcessor::slopeNames,1);
- auto styleLabel=[this](juce::Label& l,const juce::String& name){addAndMakeVisible(l);l.setText(name,juce::dontSendNotification);l.setColour(juce::Label::textColourId,muted);l.setJustificationType(juce::Justification::centred);};
- styleLabel(typeLabel,"FILTER TYPE");styleLabel(slopeLabel,"SLOPE");styleLabel(qLabel,"Q");styleLabel(freqLabel,"FREQUENCY");styleLabel(gainLabel,"GAIN");
- addAndMakeVisible(enabled);enabled.setButtonText("BAND ACTIVE");enabled.setColour(juce::ToggleButton::textColourId,text);
- frequency.onValueChange=[this]{audioProcessor.setBandFrequency(selectedBand,(float)frequency.getValue());};
- gain.onValueChange=[this]{audioProcessor.setBandGain(selectedBand,(float)gain.getValue());};
- q.onValueChange=[this]{audioProcessor.setBandQ(selectedBand,(float)q.getValue());};
- filterType.onChange=[this]{audioProcessor.setBandType(selectedBand,filterType.getSelectedItemIndex());};
- slopeType.onChange=[this]{audioProcessor.setBandSlope(selectedBand,slopeType.getSelectedItemIndex());};
- enabled.onClick=[this]{audioProcessor.setBandEnabled(selectedBand,enabled.getToggleState());};
- addAndMakeVisible(brandLabel);brandLabel.setText("FISHCOW AUDIOLAB",juce::dontSendNotification);brandLabel.setColour(juce::Label::textColourId,muted);brandLabel.setFont(juce::Font(11.0f,juce::Font::bold));
- addAndMakeVisible(nameLabel);nameLabel.setText("DYNA-Q",juce::dontSendNotification);nameLabel.setColour(juce::Label::textColourId,text);nameLabel.setFont(juce::Font(25.0f,juce::Font::bold));
- selectBand(0);startTimerHz(20);
+#include <cmath>
+
+namespace
+{
+const juce::Colour bg(0xff11151b), panel(0xff191f28), grid(0xff303946), accent(0xffe2a34b);
+const juce::Colour text(0xffe9edf2), muted(0xff8994a3), selectedCurve(0xffffc36b);
+constexpr float minHz = 20.0f, maxHz = 20000.0f, minDb = -18.0f, maxDb = 18.0f;
 }
-void DYNAQAudioProcessorEditor::selectBand(int b){
- selectedBand=juce::jlimit(0,DYNAQAudioProcessor::bandCount-1,b);
- // Selecting a grey/bypassed node activates it, making its response immediately visible.
- if(!audioProcessor.getBandEnabled(selectedBand))audioProcessor.setBandEnabled(selectedBand,true);
- syncControls();
+
+DYNAQAudioProcessorEditor::DYNAQAudioProcessorEditor(DYNAQAudioProcessor& p)
+    : AudioProcessorEditor(&p), audioProcessor(p)
+{
+    setSize(1000, 650);
+    setResizable(true, true);
+    setResizeLimits(800, 560, 1800, 1200);
+
+    auto setupSlider = [this](juce::Slider& slider, juce::Label& label, const juce::String& name, double low, double high, double step)
+    {
+        addAndMakeVisible(slider);
+        slider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
+        slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 86, 21);
+        slider.setRange(low, high, step);
+        slider.setColour(juce::Slider::rotarySliderFillColourId, accent);
+        slider.setColour(juce::Slider::thumbColourId, text);
+        slider.setColour(juce::Slider::textBoxTextColourId, text);
+        slider.setColour(juce::Slider::textBoxBackgroundColourId, panel);
+        addAndMakeVisible(label);
+        label.setText(name, juce::dontSendNotification);
+        label.setColour(juce::Label::textColourId, muted);
+        label.setJustificationType(juce::Justification::centred);
+    };
+
+    setupSlider(frequency, freqLabel, "FREQUENCY", minHz, maxHz, 0.01);
+    setupSlider(gain, gainLabel, "GAIN", minDb, maxDb, 0.01);
+    setupSlider(q, qLabel, "Q", 0.1, 12.0, 0.001);
+    setupSlider(outputGain, outputGainLabel, "OUTPUT", -24.0, 24.0, 0.01);
+    outputGain.setSkewFactorFromMidPoint(0.0);
+    outputGain.setValue(audioProcessor.getOutputGain(), juce::dontSendNotification);
+    frequency.setSkewFactorFromMidPoint(1000.0);
+
+    addAndMakeVisible(filterType);
+    filterType.addItemList(DYNAQAudioProcessor::filterTypeNames, 1);
+    filterType.setColour(juce::ComboBox::backgroundColourId, panel);
+    filterType.setColour(juce::ComboBox::textColourId, text);
+    filterType.setColour(juce::ComboBox::outlineColourId, grid);
+
+    addAndMakeVisible(slopeType);
+    slopeType.addItemList(DYNAQAudioProcessor::slopeNames, 1);
+    slopeType.setColour(juce::ComboBox::backgroundColourId, panel);
+    slopeType.setColour(juce::ComboBox::textColourId, text);
+    slopeType.setColour(juce::ComboBox::outlineColourId, grid);
+
+    auto setupLabel = [this](juce::Label& label, const juce::String& caption)
+    {
+        addAndMakeVisible(label);
+        label.setText(caption, juce::dontSendNotification);
+        label.setColour(juce::Label::textColourId, muted);
+        label.setJustificationType(juce::Justification::centred);
+    };
+    setupLabel(typeLabel, "FILTER TYPE");
+    setupLabel(slopeLabel, "SLOPE");
+
+    addAndMakeVisible(enabled);
+    enabled.setButtonText("BAND ACTIVE");
+    enabled.setColour(juce::ToggleButton::textColourId, text);
+
+    auto setupActionButton = [this](juce::Button& button, const juce::String& caption)
+    {
+        addAndMakeVisible(button);
+        button.setButtonText(caption);
+        button.setColour(juce::TextButton::buttonColourId, panel);
+        button.setColour(juce::TextButton::buttonOnColourId, accent.withAlpha(0.35f));
+        button.setColour(juce::TextButton::textColourOffId, text);
+        button.setColour(juce::TextButton::textColourOnId, text);
+    };
+    setupActionButton(aButton, "A");
+    setupActionButton(bButton, "B");
+    setupActionButton(copyAToBButton, "COPY A TO B");
+    setupActionButton(copyBToAButton, "COPY B TO A");
+    setupActionButton(bypassButton, "BYPASS");
+    setupLabel(headroomLabel, "HEADROOM: --");
+    headroomLabel.setFont(juce::Font(16.0f, juce::Font::bold));
+    aButton.setClickingTogglesState(true);
+    bButton.setClickingTogglesState(true);
+    aButton.setRadioGroupId(7301);
+    bButton.setRadioGroupId(7301);
+    aButton.setToggleState(true, juce::dontSendNotification);
+
+    frequency.onValueChange = [this] { audioProcessor.setBandFrequency(selectedBand, (float) frequency.getValue()); };
+    gain.onValueChange = [this] { audioProcessor.setBandGain(selectedBand, (float) gain.getValue()); };
+    q.onValueChange = [this] { audioProcessor.setBandQ(selectedBand, (float) q.getValue()); };
+    outputGain.onValueChange = [this] { audioProcessor.setOutputGain((float) outputGain.getValue()); };
+    filterType.onChange = [this] { if (filterType.getSelectedId() > 0) audioProcessor.setBandType(selectedBand, filterType.getSelectedItemIndex()); syncControls(); };
+    slopeType.onChange = [this] { if (slopeType.getSelectedId() > 0) audioProcessor.setBandSlope(selectedBand, slopeType.getSelectedItemIndex()); repaint(graphArea); };
+    enabled.onClick = [this] { audioProcessor.setBandEnabled(selectedBand, enabled.getToggleState()); repaint(graphArea); };
+    aButton.onClick = [this] { audioProcessor.selectAB(0); syncControls(); repaint(graphArea); };
+    bButton.onClick = [this] { audioProcessor.selectAB(1); syncControls(); repaint(graphArea); };
+    copyAToBButton.onClick = [this] { audioProcessor.copyAB(0, 1); syncControls(); repaint(graphArea); };
+    copyBToAButton.onClick = [this] { audioProcessor.copyAB(1, 0); syncControls(); repaint(graphArea); };
+    bypassButton.setClickingTogglesState(true);
+    bypassButton.onClick = [this] { audioProcessor.setBypass(bypassButton.getToggleState()); };
+
+    addAndMakeVisible(brandLabel);
+    brandLabel.setText("FISHCOW AUDIOLAB", juce::dontSendNotification);
+    brandLabel.setColour(juce::Label::textColourId, muted);
+    brandLabel.setFont(juce::Font(11.0f, juce::Font::bold));
+    addAndMakeVisible(nameLabel);
+    nameLabel.setText("DYNA-Q", juce::dontSendNotification);
+    nameLabel.setColour(juce::Label::textColourId, text);
+    nameLabel.setFont(juce::Font(25.0f, juce::Font::bold));
+
+    selectBand(0);
+    startTimerHz(24);
 }
-void DYNAQAudioProcessorEditor::syncControls(){
- frequency.setValue(audioProcessor.getBandFrequency(selectedBand),juce::dontSendNotification);
- gain.setValue(audioProcessor.getBandGain(selectedBand),juce::dontSendNotification);
- q.setValue(audioProcessor.getBandQ(selectedBand),juce::dontSendNotification);
- filterType.setSelectedItemIndex(audioProcessor.getBandType(selectedBand),juce::dontSendNotification);
- slopeType.setSelectedItemIndex(audioProcessor.getBandSlope(selectedBand),juce::dontSendNotification);
- slopeType.setEnabled(audioProcessor.getBandType(selectedBand)==3||audioProcessor.getBandType(selectedBand)==4);
- enabled.setToggleState(audioProcessor.getBandEnabled(selectedBand),juce::dontSendNotification);
+
+void DYNAQAudioProcessorEditor::selectBand(int band)
+{
+    selectedBand = juce::jlimit(0, DYNAQAudioProcessor::bandCount - 1, band);
+    syncControls();
+    repaint(graphArea);
 }
-float DYNAQAudioProcessorEditor::frequencyToX(float hz)const{
- return(float)graphArea.getX()+std::log(juce::jlimit(20.0f,20000.0f,hz)/20.0f)/std::log(1000.0f)*(float)graphArea.getWidth();
+
+void DYNAQAudioProcessorEditor::syncControls()
+{
+    frequency.setValue(audioProcessor.getBandFrequency(selectedBand), juce::dontSendNotification);
+    gain.setValue(audioProcessor.getBandGain(selectedBand), juce::dontSendNotification);
+    q.setValue(audioProcessor.getBandQ(selectedBand), juce::dontSendNotification);
+    filterType.setSelectedItemIndex(audioProcessor.getBandType(selectedBand), juce::dontSendNotification);
+    slopeType.setSelectedItemIndex(audioProcessor.getBandSlope(selectedBand), juce::dontSendNotification);
+    enabled.setToggleState(audioProcessor.getBandEnabled(selectedBand), juce::dontSendNotification);
+    const bool isPass = audioProcessor.getBandType(selectedBand) == 3 || audioProcessor.getBandType(selectedBand) == 4;
+    slopeType.setEnabled(isPass);
+    gain.setEnabled(bandHasGainControl(selectedBand));
 }
-float DYNAQAudioProcessorEditor::gainToY(float db)const{return(float)graphArea.getCentreY()-db/18.0f*(float)graphArea.getHeight()*0.5f;}
-float DYNAQAudioProcessorEditor::xToFrequency(float x)const{
- float t=juce::jlimit(0.0f,1.0f,(x-graphArea.getX())/(float)graphArea.getWidth());return 20.0f*std::pow(1000.0f,t);
+
+bool DYNAQAudioProcessorEditor::bandHasGainControl(int band) const
+{
+    const int type = audioProcessor.getBandType(band);
+    return type == 0 || type == 1 || type == 2;
 }
-float DYNAQAudioProcessorEditor::yToGain(float y)const{return juce::jlimit(-18.0f,18.0f,(graphArea.getCentreY()-y)/(float)graphArea.getHeight()*36.0f);}
-void DYNAQAudioProcessorEditor::paint(juce::Graphics& g){
- g.fillAll(bg);g.setColour(panel);g.fillRoundedRectangle(graphBounds.toFloat(),10.0f);g.setColour(grid);
- for(int i=0;i<=8;++i){float x=graphArea.getX()+graphArea.getWidth()*i/8.0f;g.drawVerticalLine((int)x,(float)graphArea.getY(),(float)graphArea.getBottom());}
- for(int db=-18;db<=18;db+=6){float y=gainToY((float)db);g.drawHorizontalLine((int)y,(float)graphArea.getX(),(float)graphArea.getRight());g.setColour(text);g.setFont(11.0f);g.drawText((db>0?"+":"")+juce::String(db)+" dB",graphBounds.getX()+5,(int)y-8,38,16,juce::Justification::right);g.setColour(grid);}
- g.setColour(muted);g.setFont(11.0f);const juce::String labels[]={"20 Hz","50","100","500","1k","5k","10k","20k"};
- for(int i=0;i<8;++i)g.drawText(labels[i],(int)(graphArea.getX()+graphArea.getWidth()*i/7.0f-20),graphArea.getBottom()+7,45,16,juce::Justification::centred);
- g.setColour(juce::Colour(0xff596575));g.drawHorizontalLine(graphArea.getCentreY(),(float)graphArea.getX(),(float)graphArea.getRight());
- juce::Path curve;bool started=false;
- for(int x=0;x<=graphArea.getWidth();++x){
-  float hz=xToFrequency((float)(graphArea.getX()+x)),total=0;
-  for(int b=0;b<DYNAQAudioProcessor::bandCount;++b){
-   if(!audioProcessor.getBandEnabled(b))continue;
-   float f=audioProcessor.getBandFrequency(b),qv=audioProcessor.getBandQ(b),db=audioProcessor.getBandGain(b),oct=std::log2(hz/f);
-   int type=audioProcessor.getBandType(b),slope=audioProcessor.getBandSlope(b);
-   switch(type){
-    case 1:total+=db/(1.0f+std::exp(juce::jlimit(-30.0f,30.0f,oct*qv*3.0f)));break;
-    case 2:total+=db/(1.0f+std::exp(juce::jlimit(-30.0f,30.0f,-oct*qv*3.0f)));break;
-    case 3:total+=-float(6*(slope+1))*juce::jlimit(0.0f,3.0f,std::log2(juce::jmax(1.0f,hz/f)));break;
-    case 4:total+=-float(6*(slope+1))*juce::jlimit(0.0f,3.0f,std::log2(juce::jmax(1.0f,f/hz)));break;
-    case 5:total+=-18.0f*std::exp(-0.5f*std::pow(oct*qv*2.0f,2.0f));break;
-    case 6:total+=-18.0f*(1.0f-std::exp(-0.5f*std::pow(oct*qv*1.8f,2.0f)));break;
-    default:total+=db*std::exp(-0.5f*std::pow(oct*qv*1.65f,2.0f));break;
-   }
-  }
-  float y=gainToY(juce::jlimit(-18.0f,18.0f,total));
-  if(!started){curve.startNewSubPath((float)(graphArea.getX()+x),y);started=true;}else curve.lineTo((float)(graphArea.getX()+x),y);
- }
- g.setColour(accent.withAlpha(0.95f));g.strokePath(curve,juce::PathStrokeType(2.2f));
- for(int b=0;b<DYNAQAudioProcessor::bandCount;++b){
-  float x=frequencyToX(audioProcessor.getBandFrequency(b)),y=gainToY(audioProcessor.getBandGain(b));bool on=audioProcessor.getBandEnabled(b);
-  g.setColour(b==selectedBand?accent:(on?accent.withAlpha(0.72f):muted.withAlpha(0.35f)));g.fillEllipse(x-6,y-6,12,12);g.setColour(bg);g.drawEllipse(x-6,y-6,12,12,1.5f);
-  g.setColour(on?text:muted);g.setFont(10.0f);g.drawText(juce::String(b+1),(int)x-5,(int)y-23,10,13,juce::Justification::centred);
- }
+
+float DYNAQAudioProcessorEditor::nodeGain(int band) const
+{
+    return bandHasGainControl(band) ? audioProcessor.getBandGain(band) : 0.0f;
 }
-void DYNAQAudioProcessorEditor::resized(){
- auto area=getLocalBounds().reduced(24);auto header=area.removeFromTop(52);
- brandLabel.setBounds(header.removeFromRight(190));nameLabel.setBounds(header.removeFromLeft(180));area.removeFromTop(12);
- graphBounds=area.removeFromTop((int)(area.getHeight()*0.66f)).reduced(4,4);
- graphArea=graphBounds.withTrimmedLeft(48).reduced(8,8);
- area.removeFromTop(14);auto controls=area;const int w=controls.getWidth()/6;
- auto place=[&](juce::Slider& s,juce::Label& l,int i){auto r=controls.withX(controls.getX()+i*w).withWidth(w);l.setBounds(r.removeFromTop(18));s.setBounds(r.reduced(6,0));};
- place(frequency,freqLabel,0);place(gain,gainLabel,1);place(q,qLabel,2);
- auto typeArea=controls.withX(controls.getX()+3*w).withWidth(w);typeLabel.setBounds(typeArea.removeFromTop(18));filterType.setBounds(typeArea.reduced(5,24).withHeight(28));
- auto slopeArea=controls.withX(controls.getX()+4*w).withWidth(w);slopeLabel.setBounds(slopeArea.removeFromTop(18));slopeType.setBounds(slopeArea.reduced(5,6).withHeight(28));
- enabled.setBounds(controls.getX()+5*w+4,controls.getY()+30,w-8,30);
+
+float DYNAQAudioProcessorEditor::frequencyToX(float hz) const
+{
+    const float t = std::log(juce::jlimit(minHz, maxHz, hz) / minHz) / std::log(maxHz / minHz);
+    return (float) graphArea.getX() + t * (float) graphArea.getWidth();
 }
-void DYNAQAudioProcessorEditor::mouseDown(const juce::MouseEvent& e){
- if(!graphArea.contains(e.getPosition()))return;
- int closest=0;float distance=1.0e9f;
- for(int b=0;b<DYNAQAudioProcessor::bandCount;++b){
-  float dx=frequencyToX(audioProcessor.getBandFrequency(b))-e.x,dy=gainToY(audioProcessor.getBandGain(b))-e.y,d=dx*dx+dy*dy;
-  if(d<distance){distance=d;closest=b;}
- }
- selectBand(closest);mouseDrag(e);
+
+float DYNAQAudioProcessorEditor::gainToY(float db) const
+{
+    return (float) graphArea.getY() + (maxDb - juce::jlimit(minDb, maxDb, db)) / (maxDb - minDb) * (float) graphArea.getHeight();
 }
-void DYNAQAudioProcessorEditor::mouseDrag(const juce::MouseEvent& e){
- if(!graphArea.contains(e.getPosition()))return;
- audioProcessor.setBandFrequency(selectedBand,xToFrequency((float)e.x));audioProcessor.setBandGain(selectedBand,yToGain((float)e.y));syncControls();
+
+float DYNAQAudioProcessorEditor::xToFrequency(float x) const
+{
+    const float t = juce::jlimit(0.0f, 1.0f, (x - (float) graphArea.getX()) / (float) graphArea.getWidth());
+    return minHz * std::pow(maxHz / minHz, t);
 }
-void DYNAQAudioProcessorEditor::timerCallback(){repaint(graphBounds);}
+
+float DYNAQAudioProcessorEditor::yToGain(float y) const
+{
+    const float t = juce::jlimit(0.0f, 1.0f, (y - (float) graphArea.getY()) / (float) graphArea.getHeight());
+    return maxDb - t * (maxDb - minDb);
+}
+
+void DYNAQAudioProcessorEditor::paint(juce::Graphics& g)
+{
+    g.fillAll(bg);
+
+    // Professional stereo input/output meters with an extended floating-point
+    // range. The 0 dBFS reference is marked explicitly; values above it remain
+    // visible instead of being collapsed into a generic OVER label.
+    if (!meterArea.isEmpty())
+    {
+        constexpr float meterDbMin = -36.0f;
+        constexpr float meterDbMax = 6.0f;
+        const juce::Colour meterGreen(0xff55b98a);
+        const juce::Colour meterAmber(0xffd9a34c);
+        const juce::Colour meterRed(0xffdf6262);
+        const int groupGap = 24;
+        const int groupWidth = (meterArea.getWidth() - groupGap) / 2;
+        const int headingHeight = 16;
+        const int rowHeight = juce::jmax(18, (meterArea.getHeight() - headingHeight) / 2);
+        const int labelWidth = 15;
+        const int valueWidth = 58;
+        const float scaleDb[] = { -36.0f, -24.0f, -12.0f, 0.0f, 6.0f };
+
+        for (int group = 0; group < 2; ++group)
+        {
+            const bool isOutput = (group == 1);
+            const int groupX = meterArea.getX() + group * (groupWidth + groupGap);
+            const int groupY = meterArea.getY();
+            g.setColour(isOutput ? accent : text);
+            g.setFont(juce::Font(11.5f, juce::Font::bold));
+            g.drawText(isOutput ? "OUTPUT" : "INPUT", groupX, groupY, groupWidth, headingHeight, juce::Justification::centred);
+
+            for (int channel = 0; channel < 2; ++channel)
+            {
+                const float peak = isOutput ? displayedOutputPeak[(size_t) channel] : displayedInputPeak[(size_t) channel];
+                const float db = peak > 0.0f ? juce::Decibels::gainToDecibels(peak, -100.0f) : -100.0f;
+                const float amount = juce::jlimit(0.0f, 1.0f, (db - meterDbMin) / (meterDbMax - meterDbMin));
+                const int y = groupY + headingHeight + channel * rowHeight;
+                g.setColour(muted);
+                g.setFont(juce::Font(11.5f, juce::Font::bold));
+                g.drawText(channel == 0 ? "L" : "R", groupX, y, labelWidth, rowHeight, juce::Justification::centredLeft);
+
+                auto bar = juce::Rectangle<float>((float) groupX + labelWidth + 3.0f, (float) y + 4.0f,
+                                                  (float) juce::jmax(1, groupWidth - labelWidth - valueWidth - 7),
+                                                  (float) juce::jmax(8, rowHeight - 8));
+                g.setColour(panel.brighter(0.55f));
+                g.fillRoundedRectangle(bar, 2.5f);
+
+                const juce::Colour levelColour = db >= 0.0f ? meterRed : (db >= -12.0f ? meterAmber : meterGreen);
+                auto fill = bar.withWidth(bar.getWidth() * amount);
+                g.setColour(levelColour);
+                if (fill.getWidth() > 0.5f)
+                    g.fillRoundedRectangle(fill, 2.5f);
+
+                // Fixed scale markers; the 0 dBFS line is brighter and more prominent.
+                for (float markerDb : scaleDb)
+                {
+                    const float markerX = bar.getX() + (markerDb - meterDbMin) / (meterDbMax - meterDbMin) * bar.getWidth();
+                    const bool zeroMarker = markerDb == 0.0f;
+                    g.setColour(zeroMarker ? text.withAlpha(0.95f) : muted.withAlpha(0.55f));
+                    g.drawVerticalLine(juce::roundToInt(markerX), bar.getY() - 2.0f, bar.getBottom() + 2.0f);
+                }
+
+                g.setColour(db >= 0.0f ? meterRed : text);
+                g.setFont(juce::Font(12.0f, juce::Font::bold));
+                const juce::String reading = db <= -99.0f ? "-inf" : ((db > 0.0f ? "+" : "") + juce::String(db, 1));
+                g.drawText(reading, groupX + groupWidth - valueWidth, y, valueWidth, rowHeight, juce::Justification::centredRight);
+            }
+        }
+
+        g.setColour(grid);
+        const int dividerX = meterArea.getX() + groupWidth + groupGap / 2;
+        g.drawVerticalLine(dividerX, (float) meterArea.getY() + 2.0f, (float) meterArea.getBottom() - 2.0f);
+    }
+
+    g.setColour(panel);
+    g.fillRoundedRectangle(graphArea.toFloat(), 9.0f);
+
+    // Frequency divisions are placed using the same logarithmic mapping as the nodes.
+    const float frequencies[] = { 20, 30, 40, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000 };
+    const juce::String frequencyLabels[] = { "20", "30", "40", "50", "100", "200", "500", "1k", "2k", "5k", "10k", "20k" };
+    for (int i = 0; i < 12; ++i)
+    {
+        const float x = frequencyToX(frequencies[i]);
+        g.setColour((frequencies[i] == 100 || frequencies[i] == 1000 || frequencies[i] == 10000) ? muted.withAlpha(0.55f) : grid);
+        g.drawVerticalLine(juce::roundToInt(x), (float) graphArea.getY(), (float) graphArea.getBottom());
+        g.setColour(muted);
+        g.setFont(10.5f);
+        g.drawText(frequencyLabels[i], juce::roundToInt(x - 19.0f), graphArea.getBottom() + 5, 38, 15, juce::Justification::centred);
+    }
+
+    for (int db = -18; db <= 18; db += 3)
+    {
+        const float y = gainToY((float) db);
+        g.setColour(db == 0 ? muted.withAlpha(0.85f) : grid.withAlpha(db % 6 == 0 ? 0.9f : 0.45f));
+        g.drawHorizontalLine(juce::roundToInt(y), (float) graphArea.getX(), (float) graphArea.getRight());
+        if (db % 6 == 0)
+        {
+            g.setColour(muted);
+            g.setFont(10.5f);
+            g.drawText((db > 0 ? "+" : "") + juce::String(db), 15, juce::roundToInt(y - 7), graphArea.getX() - 22, 14, juce::Justification::right);
+        }
+    }
+
+    // Live input spectrum: filled background overlay behind the EQ response curves.
+    juce::Path spectrum;
+    juce::Path spectrumEdge;
+    spectrum.startNewSubPath((float) graphArea.getX(), (float) graphArea.getBottom());
+    for (int px = 0; px <= graphArea.getWidth(); ++px)
+    {
+        const float hz = xToFrequency((float) graphArea.getX() + (float) px);
+        const float levelDb = audioProcessor.getAnalyserDbForFrequency(hz);
+        const float normalised = juce::jlimit(0.0f, 1.0f, (levelDb + 90.0f) / 90.0f);
+        const float x = (float) graphArea.getX() + (float) px;
+        const float y = (float) graphArea.getBottom() - normalised * (float) graphArea.getHeight();
+        spectrum.lineTo(x, y);
+        if (px == 0) spectrumEdge.startNewSubPath(x, y);
+        else spectrumEdge.lineTo(x, y);
+    }
+    spectrum.lineTo((float) graphArea.getRight(), (float) graphArea.getBottom());
+    spectrum.closeSubPath();
+    g.setColour(juce::Colour(0xff54a8c8).withAlpha(0.16f));
+    g.fillPath(spectrum);
+    g.setColour(juce::Colour(0xff69c4e4).withAlpha(0.62f));
+    g.strokePath(spectrumEdge, juce::PathStrokeType(1.0f));
+
+    // Draw each enabled band response using the same IIR coefficient response as the DSP.
+    for (int band = 0; band < DYNAQAudioProcessor::bandCount; ++band)
+    {
+        if (!audioProcessor.getBandEnabled(band)) continue;
+        juce::Path bandPath;
+        for (int px = 0; px <= graphArea.getWidth(); ++px)
+        {
+            const float hz = xToFrequency((float) graphArea.getX() + (float) px);
+            const float db = audioProcessor.getBandMagnitudeDb(band, hz);
+            const float y = gainToY(db);
+            if (px == 0) bandPath.startNewSubPath((float) graphArea.getX(), y);
+            else bandPath.lineTo((float) graphArea.getX() + (float) px, y);
+        }
+        g.setColour(band == selectedBand ? selectedCurve.withAlpha(0.95f) : accent.withAlpha(0.22f));
+        g.strokePath(bandPath, juce::PathStrokeType(band == selectedBand ? 1.8f : 1.0f));
+    }
+
+    // Combined response is the sum of the enabled bands' dB responses.
+    juce::Path combined;
+    for (int px = 0; px <= graphArea.getWidth(); ++px)
+    {
+        const float hz = xToFrequency((float) graphArea.getX() + (float) px);
+        float totalDb = audioProcessor.getOutputGain();
+        for (int band = 0; band < DYNAQAudioProcessor::bandCount; ++band)
+            if (audioProcessor.getBandEnabled(band)) totalDb += audioProcessor.getBandMagnitudeDb(band, hz);
+        const float y = gainToY(juce::jlimit(minDb, maxDb, totalDb));
+        if (px == 0) combined.startNewSubPath((float) graphArea.getX(), y);
+        else combined.lineTo((float) graphArea.getX() + (float) px, y);
+    }
+    g.setColour(accent);
+    g.strokePath(combined, juce::PathStrokeType(2.5f));
+
+    for (int band = 0; band < DYNAQAudioProcessor::bandCount; ++band)
+    {
+        const float x = frequencyToX(audioProcessor.getBandFrequency(band));
+        const float y = gainToY(nodeGain(band));
+        const bool on = audioProcessor.getBandEnabled(band);
+        const float radius = band == selectedBand ? 7.0f : 5.5f;
+        g.setColour(on ? (band == selectedBand ? selectedCurve : accent) : muted.withAlpha(0.35f));
+        g.fillEllipse(x - radius, y - radius, radius * 2.0f, radius * 2.0f);
+        g.setColour(bg);
+        g.drawEllipse(x - radius, y - radius, radius * 2.0f, radius * 2.0f, 1.5f);
+        g.setColour(on ? text : muted);
+        g.setFont(band == selectedBand ? 11.5f : 10.0f);
+        g.drawText(juce::String(band + 1), juce::roundToInt(x - 10.0f), juce::roundToInt(y - 25.0f), 20, 15, juce::Justification::centred);
+    }
+
+    g.setColour(muted);
+    g.setFont(10.5f);
+    g.drawText("Selected: " + juce::String(audioProcessor.getBandFrequency(selectedBand), 1) + " Hz   "
+               + juce::String(audioProcessor.getBandGain(selectedBand), 2) + " dB   Q "
+               + juce::String(audioProcessor.getBandQ(selectedBand), 3),
+               graphArea.getX() + 10, graphArea.getY() + 7, 360, 16, juce::Justification::left);
+}
+
+void DYNAQAudioProcessorEditor::resized()
+{
+    auto area = getLocalBounds().reduced(24);
+    auto header = area.removeFromTop(68);
+    brandLabel.setBounds(header.removeFromRight(190));
+    nameLabel.setBounds(header.removeFromLeft(180));
+    meterArea = header.reduced(8, 3);
+
+    area.removeFromTop(12);
+    auto graphBounds = area.removeFromTop((int) (area.getHeight() * 0.68f));
+    graphArea = graphBounds.withTrimmedLeft(54).withTrimmedRight(12).withTrimmedTop(8).withTrimmedBottom(23);
+    area.removeFromTop(13);
+    auto controls = area;
+    auto abRow = controls.removeFromTop(28);
+    const int abGap = 6;
+    int x = abRow.getX();
+    aButton.setBounds(x, abRow.getY(), 36, 26); x += 36 + abGap;
+    bButton.setBounds(x, abRow.getY(), 36, 26); x += 36 + abGap;
+    copyAToBButton.setBounds(x, abRow.getY(), 104, 26); x += 104 + abGap;
+    copyBToAButton.setBounds(x, abRow.getY(), 104, 26); x += 104 + abGap;
+    bypassButton.setBounds(x, abRow.getY(), 86, 26);
+    headroomLabel.setBounds(x + 94, abRow.getY(), 190, 30);
+    controls.removeFromTop(5);
+    const int columnWidth = controls.getWidth() / 7;
+    auto placeSlider = [&](juce::Slider& slider, juce::Label& label, int column)
+    {
+        auto bounds = controls.withX(controls.getX() + column * columnWidth).withWidth(columnWidth);
+        label.setBounds(bounds.removeFromTop(17));
+        slider.setBounds(bounds.reduced(5, 0));
+    };
+    placeSlider(frequency, freqLabel, 0);
+    placeSlider(gain, gainLabel, 1);
+    placeSlider(q, qLabel, 2);
+    auto typeBounds = controls.withX(controls.getX() + 3 * columnWidth).withWidth(columnWidth);
+    typeLabel.setBounds(typeBounds.removeFromTop(17));
+    filterType.setBounds(typeBounds.reduced(5, 18).withHeight(28));
+    auto slopeBounds = controls.withX(controls.getX() + 4 * columnWidth).withWidth(columnWidth);
+    slopeLabel.setBounds(slopeBounds.removeFromTop(17));
+    slopeType.setBounds(slopeBounds.reduced(5, 18).withHeight(28));
+    enabled.setBounds(controls.getX() + 5 * columnWidth + 4, controls.getY() + 26, columnWidth - 8, 30);
+    placeSlider(outputGain, outputGainLabel, 6);
+}
+
+void DYNAQAudioProcessorEditor::mouseDown(const juce::MouseEvent& event)
+{
+    if (!graphArea.contains(event.getPosition())) return;
+    int nearestBand = -1;
+    float nearestDistanceSquared = 16.0f * 16.0f;
+    for (int band = 0; band < DYNAQAudioProcessor::bandCount; ++band)
+    {
+        const float dx = frequencyToX(audioProcessor.getBandFrequency(band)) - (float) event.x;
+        const float dy = gainToY(nodeGain(band)) - (float) event.y;
+        const float distanceSquared = dx * dx + dy * dy;
+        if (distanceSquared < nearestDistanceSquared) { nearestDistanceSquared = distanceSquared; nearestBand = band; }
+    }
+    if (nearestBand < 0) return; // Empty graph clicks do not jump to a distant band.
+    selectBand(nearestBand);
+    draggingNode = true;
+    dragOrigin = event.position;
+    dragStartFrequency = audioProcessor.getBandFrequency(selectedBand);
+    dragStartGain = audioProcessor.getBandGain(selectedBand);
+}
+
+void DYNAQAudioProcessorEditor::mouseDrag(const juce::MouseEvent& event)
+{
+    if (!draggingNode) return;
+    const float precision = event.mods.isShiftDown() ? 0.12f : 1.0f;
+    const float dx = (event.position.x - dragOrigin.x) * precision;
+    const float dy = (event.position.y - dragOrigin.y) * precision;
+    const float frequencyRatio = std::pow(maxHz / minHz, dx / (float) graphArea.getWidth());
+    audioProcessor.setBandFrequency(selectedBand, juce::jlimit(minHz, maxHz, dragStartFrequency * frequencyRatio));
+    if (bandHasGainControl(selectedBand))
+        audioProcessor.setBandGain(selectedBand, juce::jlimit(minDb, maxDb, dragStartGain - dy * (maxDb - minDb) / (float) graphArea.getHeight()));
+    syncControls();
+    repaint(graphArea);
+}
+
+void DYNAQAudioProcessorEditor::mouseUp(const juce::MouseEvent&) { draggingNode = false; }
+void DYNAQAudioProcessorEditor::timerCallback()
+{
+    // Approx. 350 ms peak release at the 24 Hz UI refresh rate. Attack is
+    // immediate (max of the new block peak and the decaying display value).
+    constexpr float release = 0.888f;
+    for (int channel = 0; channel < 2; ++channel)
+    {
+        displayedInputPeak[(size_t) channel] = juce::jmax(audioProcessor.getInputPeak(channel), displayedInputPeak[(size_t) channel] * release);
+        displayedOutputPeak[(size_t) channel] = juce::jmax(audioProcessor.getOutputPeak(channel), displayedOutputPeak[(size_t) channel] * release);
+    }
+    if (audioProcessor.serviceABSwitch())
+    {
+        syncControls();
+        repaint(graphArea);
+    }
+    aButton.setToggleState(audioProcessor.getActiveAB() == 0, juce::dontSendNotification);
+    bButton.setToggleState(audioProcessor.getActiveAB() == 1, juce::dontSendNotification);
+    bypassButton.setToggleState(audioProcessor.getBypass(), juce::dontSendNotification);
+    const float outputPeak = juce::jmax(displayedOutputPeak[0], displayedOutputPeak[1]);
+    if (outputPeak > 0.0f)
+    {
+        const float outputDb = juce::Decibels::gainToDecibels(outputPeak, -100.0f);
+        if (outputDb >= 0.0f)
+        {
+            headroomLabel.setText("OVER: +" + juce::String(outputDb, 1) + " dB", juce::dontSendNotification);
+            headroomLabel.setColour(juce::Label::textColourId, juce::Colour(0xffdf6262));
+        }
+        else
+        {
+            headroomLabel.setText("HEADROOM: " + juce::String(-outputDb, 1) + " dB", juce::dontSendNotification);
+            headroomLabel.setColour(juce::Label::textColourId, juce::Colour(0xff55b98a));
+        }
+    }
+    else
+    {
+        headroomLabel.setText("HEADROOM: --", juce::dontSendNotification);
+        headroomLabel.setColour(juce::Label::textColourId, muted);
+    }
+    repaint(graphArea);
+    repaint(meterArea);
+}

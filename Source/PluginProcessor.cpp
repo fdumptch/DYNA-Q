@@ -1,91 +1,494 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include <limits>
-const juce::StringArray DYNAQAudioProcessor::filterTypeNames{"Bell","Low Shelf","High Shelf","Low Pass","High Pass","Notch","Band Pass"};
-const juce::StringArray DYNAQAudioProcessor::slopeNames{"6 dB/oct","12 dB/oct","24 dB/oct"};
-namespace { juce::String key(int b,const juce::String& s){return "b"+juce::String(b+1)+s;} }
-DYNAQAudioProcessor::DYNAQAudioProcessor():AudioProcessor(BusesProperties().withInput("Input",juce::AudioChannelSet::stereo(),true).withOutput("Output",juce::AudioChannelSet::stereo(),true)),parameters(*this,nullptr,"DYNAQ_STATE",createParameterLayout()){}
-juce::AudioProcessorValueTreeState::ParameterLayout DYNAQAudioProcessor::createParameterLayout(){
- juce::AudioProcessorValueTreeState::ParameterLayout l;
- for(int i=0;i<bandCount;++i){auto n=i+1;
-  l.add(std::make_unique<juce::AudioParameterBool>(key(i,"on"),"Band "+juce::String(n)+" Enabled",true));
-  l.add(std::make_unique<juce::AudioParameterChoice>(key(i,"type"),"Band "+juce::String(n)+" Filter Type",filterTypeNames,i==0?4:(i==7?3:0)));
-  l.add(std::make_unique<juce::AudioParameterChoice>(key(i,"slope"),"Band "+juce::String(n)+" Filter Slope",slopeNames,1));
-  l.add(std::make_unique<juce::AudioParameterFloat>(key(i,"freq"),"Band "+juce::String(n)+" Frequency",juce::NormalisableRange<float>(20,20000,0,0.25f),juce::jlimit(20.0f,20000.0f,45.0f*std::pow(2.0f,float(i)*1.25f))));
-  l.add(std::make_unique<juce::AudioParameterFloat>(key(i,"gain"),"Band "+juce::String(n)+" Gain",juce::NormalisableRange<float>(-18,18,0.01f),0.0f));
-  l.add(std::make_unique<juce::AudioParameterFloat>(key(i,"q"),"Band "+juce::String(n)+" Q",juce::NormalisableRange<float>(0.1f,12,0.001f,0.5f),0.707f));
- } return l;
+#include <algorithm>
+#include <cmath>
+
+const juce::StringArray DYNAQAudioProcessor::filterTypeNames { "Bell", "Low Shelf", "High Shelf", "Low Pass", "High Pass", "Notch", "Band Pass" };
+const juce::StringArray DYNAQAudioProcessor::slopeNames { "6 dB/oct", "12 dB/oct", "24 dB/oct" };
+
+juce::String DYNAQAudioProcessor::parameterKey(int bank, int band, const juce::String& suffix)
+{
+    const auto base = "b" + juce::String(band + 1) + suffix;
+    return bank == 0 ? base : base + "B";
 }
-bool DYNAQAudioProcessor::isBusesLayoutSupported(const BusesLayout& x) const{auto i=x.getMainInputChannelSet(),o=x.getMainOutputChannelSet();return i==o&&(i==juce::AudioChannelSet::mono()||i==juce::AudioChannelSet::stereo());}
-void DYNAQAudioProcessor::prepareToPlay(double sr,int spb){
- currentSampleRate=sr; juce::dsp::ProcessSpec spec{sr,(juce::uint32)juce::jmax(1,spb),(juce::uint32)juce::jmax(1,getTotalNumOutputChannels())};
- lastFrequency.fill(-1);lastGain.fill(std::numeric_limits<float>::quiet_NaN());lastQ.fill(-1);lastType.fill(-1);lastSlope.fill(-1);
- for(auto& band:filters)for(auto& channel:band)for(auto& f:channel){f.reset();f.prepare(spec);} updateFilters();
+
+DYNAQAudioProcessor::DYNAQAudioProcessor()
+    : AudioProcessor(BusesProperties().withInput("Input", juce::AudioChannelSet::stereo(), true)
+                                      .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
+      parameters(*this, nullptr, "DYNAQ_STATE", createParameterLayout())
+{
+    for (auto& value : analyserSpectrumDb) value.store(-90.0f, std::memory_order_relaxed);
+    for (int channel = 0; channel < 2; ++channel)
+    {
+        inputPeak[(size_t) channel].store(0.0f, std::memory_order_relaxed);
+        outputPeak[(size_t) channel].store(0.0f, std::memory_order_relaxed);
+    }
 }
-void DYNAQAudioProcessor::updateFilters(){
- for(int i=0;i<bandCount;++i){
-  auto n=(size_t)i;
-  float f=juce::jlimit(10.0f,float(currentSampleRate*0.49),getBandFrequency(i));
-  float g=getBandGain(i),q=getBandQ(i);
-  int t=getBandType(i),s=getBandSlope(i);
-  if(f==lastFrequency[n]&&g==lastGain[n]&&q==lastQ[n]&&t==lastType[n]&&s==lastSlope[n])continue;
-  juce::dsp::IIR::Coefficients<float>::Ptr c, second;
-  if(t==3 || t==4){
-   const bool lowPass=(t==3);
-   if(s==0)
-    c=lowPass?juce::dsp::IIR::Coefficients<float>::makeFirstOrderLowPass(currentSampleRate,f)
-             :juce::dsp::IIR::Coefficients<float>::makeFirstOrderHighPass(currentSampleRate,f);
-   else
-    c=lowPass?juce::dsp::IIR::Coefficients<float>::makeLowPass(currentSampleRate,f,s==2?0.5411961f:0.7071068f)
-             :juce::dsp::IIR::Coefficients<float>::makeHighPass(currentSampleRate,f,s==2?0.5411961f:0.7071068f);
-   if(s==2)
-    second=lowPass?juce::dsp::IIR::Coefficients<float>::makeLowPass(currentSampleRate,f,1.306563f)
-                  :juce::dsp::IIR::Coefficients<float>::makeHighPass(currentSampleRate,f,1.306563f);
-  } else {
-   switch(t){
-    case 1:c=juce::dsp::IIR::Coefficients<float>::makeLowShelf(currentSampleRate,f,q,juce::Decibels::decibelsToGain(g));break;
-    case 2:c=juce::dsp::IIR::Coefficients<float>::makeHighShelf(currentSampleRate,f,q,juce::Decibels::decibelsToGain(g));break;
-    case 5:c=juce::dsp::IIR::Coefficients<float>::makeNotch(currentSampleRate,f,q);break;
-    case 6:c=juce::dsp::IIR::Coefficients<float>::makeBandPass(currentSampleRate,f,q);break;
-    default:c=juce::dsp::IIR::Coefficients<float>::makePeakFilter(currentSampleRate,f,q,juce::Decibels::decibelsToGain(g));break;
-   }
-  }
-  for(auto& channel:filters[n]){
-   channel[0].coefficients=c;
-   if(second!=nullptr) channel[1].coefficients=second;
-  }
-  lastFrequency[n]=f;lastGain[n]=g;lastQ[n]=q;lastType[n]=t;lastSlope[n]=s;
- }
+
+juce::AudioProcessorValueTreeState::ParameterLayout DYNAQAudioProcessor::createParameterLayout()
+{
+    juce::AudioProcessorValueTreeState::ParameterLayout layout;
+    layout.add(std::make_unique<juce::AudioParameterFloat>("outputGain", "Output Gain (A)",
+        juce::NormalisableRange<float>(-24.0f, 24.0f, 0.01f), 0.0f));
+    layout.add(std::make_unique<juce::AudioParameterFloat>("outputGainB", "Output Gain (B)",
+        juce::NormalisableRange<float>(-24.0f, 24.0f, 0.01f), 0.0f));
+    for (int bank = 0; bank < 2; ++bank)
+        for (int i = 0; i < bandCount; ++i)
+        {
+            const int defaultType = (i == 0 ? 4 : (i == bandCount - 1 ? 3 : 0));
+            const auto labelSuffix = bank == 0 ? juce::String() : juce::String(" (B)");
+            layout.add(std::make_unique<juce::AudioParameterBool>(parameterKey(bank, i, "on"), "Band " + juce::String(i + 1) + " Enabled" + labelSuffix, true));
+            layout.add(std::make_unique<juce::AudioParameterChoice>(parameterKey(bank, i, "type"), "Band " + juce::String(i + 1) + " Filter Type" + labelSuffix, filterTypeNames, defaultType));
+            layout.add(std::make_unique<juce::AudioParameterChoice>(parameterKey(bank, i, "slope"), "Band " + juce::String(i + 1) + " Slope" + labelSuffix, slopeNames, 1));
+            layout.add(std::make_unique<juce::AudioParameterFloat>(parameterKey(bank, i, "freq"), "Band " + juce::String(i + 1) + " Frequency" + labelSuffix,
+                juce::NormalisableRange<float>(20.0f, 20000.0f, 0.0f, 0.25f), juce::jlimit(20.0f, 20000.0f, 45.0f * std::pow(2.0f, float(i) * 1.25f))));
+            layout.add(std::make_unique<juce::AudioParameterFloat>(parameterKey(bank, i, "gain"), "Band " + juce::String(i + 1) + " Gain" + labelSuffix,
+                juce::NormalisableRange<float>(-18.0f, 18.0f, 0.01f), 0.0f));
+            layout.add(std::make_unique<juce::AudioParameterFloat>(parameterKey(bank, i, "q"), "Band " + juce::String(i + 1) + " Q" + labelSuffix,
+                juce::NormalisableRange<float>(0.1f, 12.0f, 0.001f, 0.5f), 0.707f));
+        }
+    return layout;
 }
-void DYNAQAudioProcessor::processBlock(juce::AudioBuffer<float>& b,juce::MidiBuffer&){
- juce::ScopedNoDenormals guard;updateFilters();
- const int channels=juce::jmin(b.getNumChannels(),getTotalNumOutputChannels());
- juce::dsp::AudioBlock<float> block(b);
- for(int band=0;band<bandCount;++band){
-  if(!getBandEnabled(band))continue;
-  const bool useSecond=(getBandType(band)==3||getBandType(band)==4)&&getBandSlope(band)==2;
-  for(int ch=0;ch<channels;++ch){
-   auto cb=block.getSingleChannelBlock((size_t)ch);
-   juce::dsp::ProcessContextReplacing<float> context(cb);
-   auto& stages=filters[(size_t)band][(size_t)ch];
-   stages[0].process(context);
-   if(useSecond)stages[1].process(context);
-  }
- }
+
+bool DYNAQAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
+{
+    const auto input = layouts.getMainInputChannelSet(), output = layouts.getMainOutputChannelSet();
+    return input == output && (input == juce::AudioChannelSet::mono() || input == juce::AudioChannelSet::stereo());
 }
-void DYNAQAudioProcessor::setBandFrequency(int b,float v){if(b>=0&&b<bandCount)parameters.getParameter(key(b,"freq"))->setValueNotifyingHost(parameters.getParameterRange(key(b,"freq")).convertTo0to1(v));}
-void DYNAQAudioProcessor::setBandGain(int b,float v){if(b>=0&&b<bandCount)parameters.getParameter(key(b,"gain"))->setValueNotifyingHost(parameters.getParameterRange(key(b,"gain")).convertTo0to1(v));}
-void DYNAQAudioProcessor::setBandQ(int b,float v){if(b>=0&&b<bandCount)parameters.getParameter(key(b,"q"))->setValueNotifyingHost(parameters.getParameterRange(key(b,"q")).convertTo0to1(v));}
-void DYNAQAudioProcessor::setBandType(int b,int v){if(b>=0&&b<bandCount)parameters.getParameter(key(b,"type"))->setValueNotifyingHost(parameters.getParameterRange(key(b,"type")).convertTo0to1(float(juce::jlimit(0,filterTypeNames.size()-1,v))));}
-float DYNAQAudioProcessor::getBandFrequency(int b)const{return b>=0&&b<bandCount?parameters.getRawParameterValue(key(b,"freq"))->load():1000.0f;}
-float DYNAQAudioProcessor::getBandGain(int b)const{return b>=0&&b<bandCount?parameters.getRawParameterValue(key(b,"gain"))->load():0.0f;}
-float DYNAQAudioProcessor::getBandQ(int b)const{return b>=0&&b<bandCount?parameters.getRawParameterValue(key(b,"q"))->load():0.707f;}
-int DYNAQAudioProcessor::getBandType(int b)const{return b>=0&&b<bandCount?juce::roundToInt(parameters.getRawParameterValue(key(b,"type"))->load()):0;}
-bool DYNAQAudioProcessor::getBandEnabled(int b)const{return b>=0&&b<bandCount&&parameters.getRawParameterValue(key(b,"on"))->load()>0.5f;}
-void DYNAQAudioProcessor::setBandEnabled(int b,bool e){if(b>=0&&b<bandCount)parameters.getParameter(key(b,"on"))->setValueNotifyingHost(e?1.0f:0.0f);}
-void DYNAQAudioProcessor::setBandSlope(int b,int v){if(b>=0&&b<bandCount)parameters.getParameter(key(b,"slope"))->setValueNotifyingHost(parameters.getParameterRange(key(b,"slope")).convertTo0to1(float(juce::jlimit(0,slopeNames.size()-1,v))));}
-int DYNAQAudioProcessor::getBandSlope(int b)const{return b>=0&&b<bandCount?juce::roundToInt(parameters.getRawParameterValue(key(b,"slope"))->load()):1;}
-void DYNAQAudioProcessor::getStateInformation(juce::MemoryBlock& d){auto s=parameters.copyState();std::unique_ptr<juce::XmlElement> x(s.createXml());copyXmlToBinary(*x,d);}
-void DYNAQAudioProcessor::setStateInformation(const void* d,int n){std::unique_ptr<juce::XmlElement>x(getXmlFromBinary(d,n));if(x&&x->hasTagName(parameters.state.getType()))parameters.replaceState(juce::ValueTree::fromXml(*x));}
-juce::AudioProcessorEditor* DYNAQAudioProcessor::createEditor(){return new DYNAQAudioProcessorEditor(*this);}
-juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter(){return new DYNAQAudioProcessor();}
+
+void DYNAQAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
+{
+    currentSampleRate = sampleRate;
+    for (int bank = 0; bank < 2; ++bank)
+    {
+        outputGainSmoothed[(size_t) bank].reset(sampleRate, 0.02);
+        outputGainSmoothed[(size_t) bank].setCurrentAndTargetValue(juce::Decibels::decibelsToGain(getOutputGainForBank(bank)));
+    }
+    wetMix.reset(sampleRate, 0.015);
+    wetMix.setCurrentAndTargetValue(getBypass() ? 0.0f : 1.0f);
+    abMix.reset(sampleRate, 0.02);
+    abMix.setCurrentAndTargetValue((float) getActiveAB());
+
+    const int channels = juce::jmax(1, getTotalNumOutputChannels());
+    const int capacity = juce::jmax(65536, samplesPerBlock);
+    dryBuffer.setSize(channels, capacity, false, true, true);
+    for (auto& work : bankBuffers) work.setSize(channels, capacity, false, true, true);
+
+    analyserFifo.fill(0.0f);
+    analyserFftData.fill(0.0f);
+    for (int i = 0; i < fftSize; ++i)
+        analyserWindow[(size_t) i] = 0.5f - 0.5f * std::cos(juce::MathConstants<float>::twoPi * (float) i / (float) (fftSize - 1));
+    analyserWritePosition = analyserSamplesSinceUpdate = 0;
+    for (auto& value : analyserSpectrumDb) value.store(-90.0f, std::memory_order_relaxed);
+
+    juce::dsp::ProcessSpec spec { sampleRate, (juce::uint32) juce::jmax(1, samplesPerBlock), (juce::uint32) channels };
+    for (int bank = 0; bank < 2; ++bank)
+    {
+        lastFrequency[(size_t) bank].fill(-1.0f);
+        lastGain[(size_t) bank].fill(std::numeric_limits<float>::quiet_NaN());
+        lastQ[(size_t) bank].fill(-1.0f);
+        lastType[(size_t) bank].fill(-1);
+        lastSlope[(size_t) bank].fill(-1);
+        for (auto& band : filters[(size_t) bank])
+            for (auto& channel : band)
+                for (auto& stage : channel) { stage.reset(); stage.prepare(spec); }
+    }
+    updateFilters();
+}
+
+float DYNAQAudioProcessor::getBandFrequencyForBank(int bank, int band) const { return parameters.getRawParameterValue(parameterKey(bank, band, "freq"))->load(); }
+float DYNAQAudioProcessor::getBandGainForBank(int bank, int band) const { return parameters.getRawParameterValue(parameterKey(bank, band, "gain"))->load(); }
+float DYNAQAudioProcessor::getBandQForBank(int bank, int band) const { return parameters.getRawParameterValue(parameterKey(bank, band, "q"))->load(); }
+int DYNAQAudioProcessor::getBandTypeForBank(int bank, int band) const { return juce::roundToInt(parameters.getRawParameterValue(parameterKey(bank, band, "type"))->load()); }
+int DYNAQAudioProcessor::getBandSlopeForBank(int bank, int band) const { return juce::roundToInt(parameters.getRawParameterValue(parameterKey(bank, band, "slope"))->load()); }
+bool DYNAQAudioProcessor::getBandEnabledForBank(int bank, int band) const { return parameters.getRawParameterValue(parameterKey(bank, band, "on"))->load() > 0.5f; }
+
+DYNAQAudioProcessor::Coefficients::Ptr DYNAQAudioProcessor::makeBandCoefficients(int bank, int band, int stage) const
+{
+    const float frequency = juce::jlimit(10.0f, float(currentSampleRate * 0.49), getBandFrequencyForBank(bank, band));
+    const float gain = getBandGainForBank(bank, band), qValue = getBandQForBank(bank, band);
+    const int type = getBandTypeForBank(bank, band), slope = getBandSlopeForBank(bank, band);
+    if ((type == 3 || type == 4) && slope == 0)
+        return type == 3 ? Coefficients::makeFirstOrderLowPass(currentSampleRate, frequency) : Coefficients::makeFirstOrderHighPass(currentSampleRate, frequency);
+    if ((type == 3 || type == 4) && slope == 2)
+    {
+        const float stageQ = stage == 0 ? 0.5411961f : 1.306563f;
+        return type == 3 ? Coefficients::makeLowPass(currentSampleRate, frequency, stageQ) : Coefficients::makeHighPass(currentSampleRate, frequency, stageQ);
+    }
+    switch (type)
+    {
+        case 1: return Coefficients::makeLowShelf(currentSampleRate, frequency, qValue, juce::Decibels::decibelsToGain(gain));
+        case 2: return Coefficients::makeHighShelf(currentSampleRate, frequency, qValue, juce::Decibels::decibelsToGain(gain));
+        case 3: return Coefficients::makeLowPass(currentSampleRate, frequency, qValue);
+        case 4: return Coefficients::makeHighPass(currentSampleRate, frequency, qValue);
+        case 5: return Coefficients::makeNotch(currentSampleRate, frequency, qValue);
+        case 6: return Coefficients::makeBandPass(currentSampleRate, frequency, qValue);
+        default: return Coefficients::makePeakFilter(currentSampleRate, frequency, qValue, juce::Decibels::decibelsToGain(gain));
+    }
+}
+
+void DYNAQAudioProcessor::updateFilters()
+{
+    for (int bank = 0; bank < 2; ++bank)
+        for (int band = 0; band < bandCount; ++band)
+        {
+            const auto b = (size_t) band, s = (size_t) bank;
+            const float f = getBandFrequencyForBank(bank, band), g = getBandGainForBank(bank, band), qValue = getBandQForBank(bank, band);
+            const int type = getBandTypeForBank(bank, band), slope = getBandSlopeForBank(bank, band);
+            if (f == lastFrequency[s][b] && g == lastGain[s][b] && qValue == lastQ[s][b] && type == lastType[s][b] && slope == lastSlope[s][b]) continue;
+            for (int stage = 0; stage < 2; ++stage)
+            {
+                auto coefficients = makeBandCoefficients(bank, band, stage);
+                for (auto& channel : filters[s][b]) channel[(size_t) stage].coefficients = coefficients;
+            }
+            lastFrequency[s][b] = f; lastGain[s][b] = g; lastQ[s][b] = qValue; lastType[s][b] = type; lastSlope[s][b] = slope;
+        }
+}
+
+void DYNAQAudioProcessor::pushAnalyserSamples(const juce::AudioBuffer<float>& buffer)
+{
+    const int numSamples = buffer.getNumSamples(), numChannels = buffer.getNumChannels();
+    if (numChannels == 0 || numSamples == 0) return;
+    const float* left = buffer.getReadPointer(0);
+    const float* right = numChannels > 1 ? buffer.getReadPointer(1) : nullptr;
+    for (int sample = 0; sample < numSamples; ++sample)
+    {
+        const float mono = right != nullptr ? 0.5f * (left[sample] + right[sample]) : left[sample];
+        analyserFifo[(size_t) analyserWritePosition] = mono;
+        analyserWritePosition = (analyserWritePosition + 1) % fftSize;
+        if (++analyserSamplesSinceUpdate >= 1024)
+        {
+            analyserSamplesSinceUpdate = 0;
+            for (int i = 0; i < fftSize; ++i)
+            {
+                const int index = (analyserWritePosition + i) % fftSize;
+                analyserFftData[(size_t) i] = analyserFifo[(size_t) index] * analyserWindow[(size_t) i];
+            }
+            std::fill(analyserFftData.begin() + fftSize, analyserFftData.end(), 0.0f);
+            analyserFFT.performFrequencyOnlyForwardTransform(analyserFftData.data());
+            for (int bin = 0; bin < fftBins; ++bin)
+            {
+                const float magnitude = analyserFftData[(size_t) bin] * (2.0f / (float) fftSize);
+                const float db = juce::Decibels::gainToDecibels(magnitude, -90.0f);
+                const float previous = analyserSpectrumDb[(size_t) bin].load(std::memory_order_relaxed);
+                const float smoothed = db > previous ? (0.55f * previous + 0.45f * db) : (0.82f * previous + 0.18f * db);
+                analyserSpectrumDb[(size_t) bin].store(juce::jmax(-90.0f, smoothed), std::memory_order_relaxed);
+            }
+        }
+    }
+}
+
+float DYNAQAudioProcessor::getAnalyserDbForFrequency(float frequencyHz) const
+{
+    const double safeFrequency = juce::jlimit(0.0, currentSampleRate * 0.5, (double) frequencyHz);
+    const double binPosition = safeFrequency * (double) fftSize / currentSampleRate;
+    const int lowerBin = juce::jlimit(0, fftBins - 1, (int) std::floor(binPosition));
+    const int upperBin = juce::jmin(lowerBin + 1, fftBins - 1);
+    const float fraction = (float) juce::jlimit(0.0, 1.0, binPosition - (double) lowerBin);
+    const float low = juce::Decibels::decibelsToGain(analyserSpectrumDb[(size_t) lowerBin].load(std::memory_order_relaxed));
+    const float high = juce::Decibels::decibelsToGain(analyserSpectrumDb[(size_t) upperBin].load(std::memory_order_relaxed));
+    return juce::Decibels::gainToDecibels(low + (high - low) * fraction, -90.0f);
+}
+
+void DYNAQAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+{
+    juce::ScopedNoDenormals noDenormals;
+    const int meterChannels = juce::jmin(2, buffer.getNumChannels()), numSamples = buffer.getNumSamples();
+    for (int channel = 0; channel < meterChannels; ++channel)
+    {
+        const float* samples = buffer.getReadPointer(channel);
+        float peak = 0.0f;
+        for (int sample = 0; sample < numSamples; ++sample)
+            if (std::isfinite(samples[sample])) peak = juce::jmax(peak, std::abs(samples[sample]));
+        inputPeak[(size_t) channel].store(peak, std::memory_order_relaxed);
+    }
+    if (meterChannels < 2) inputPeak[1].store(0.0f, std::memory_order_relaxed);
+    pushAnalyserSamples(buffer);
+
+    const int channels = juce::jmin(buffer.getNumChannels(), getTotalNumOutputChannels());
+    if (numSamples <= dryBuffer.getNumSamples())
+    {
+        for (int channel = 0; channel < channels; ++channel) dryBuffer.copyFrom(channel, 0, buffer, channel, 0, numSamples);
+        updateFilters();
+        for (int bank = 0; bank < 2; ++bank)
+        {
+            auto& work = bankBuffers[(size_t) bank];
+            for (int channel = 0; channel < channels; ++channel) work.copyFrom(channel, 0, dryBuffer, channel, 0, numSamples);
+            juce::dsp::AudioBlock<float> block(work);
+            for (int band = 0; band < bandCount; ++band)
+                if (getBandEnabledForBank(bank, band))
+                    for (int channel = 0; channel < channels; ++channel)
+                    {
+                        auto oneChannel = block.getSingleChannelBlock((size_t) channel);
+                        juce::dsp::ProcessContextReplacing<float> context(oneChannel);
+                        auto& firstStage = filters[(size_t) bank][(size_t) band][(size_t) channel][0];
+                        auto& secondStage = filters[(size_t) bank][(size_t) band][(size_t) channel][1];
+                        firstStage.process(context);
+                        const bool usesSecondStage = (getBandTypeForBank(bank, band) == 3 || getBandTypeForBank(bank, band) == 4)
+                                                  && getBandSlopeForBank(bank, band) == 2;
+                        if (usesSecondStage)
+                            secondStage.process(context);
+
+                        // A pathological coefficient/state must never poison the output.
+                        // Restore the affected samples to the unprocessed input and clear
+                        // this band's history so the filter can recover on the next block.
+                        auto* processed = work.getWritePointer(channel);
+                        const auto* dry = dryBuffer.getReadPointer(channel);
+                        bool filterFault = false;
+                        for (int sample = 0; sample < numSamples; ++sample)
+                        {
+                            const float value = processed[sample];
+                            if (!std::isfinite(value) || std::abs(value) > 1.0e6f)
+                            {
+                                processed[sample] = dry[sample];
+                                filterFault = true;
+                            }
+                        }
+                        if (filterFault)
+                        {
+                            firstStage.reset();
+                            secondStage.reset();
+                        }
+                    }
+        }
+
+        abMix.setTargetValue((float) getActiveAB());
+        for (int bank = 0; bank < 2; ++bank)
+            outputGainSmoothed[(size_t) bank].setTargetValue(juce::Decibels::decibelsToGain(getOutputGainForBank(bank)));
+        wetMix.setTargetValue(getBypass() ? 0.0f : 1.0f);
+        for (int sample = 0; sample < numSamples; ++sample)
+        {
+            const float angle = abMix.getNextValue() * juce::MathConstants<float>::halfPi;
+            const float gainA = std::cos(angle), gainB = std::sin(angle);
+            const float bankGainA = outputGainSmoothed[0].getNextValue();
+            const float bankGainB = outputGainSmoothed[1].getNextValue();
+            const float wet = wetMix.getNextValue(), dry = 1.0f - wet;
+            for (int channel = 0; channel < channels; ++channel)
+            {
+                const float processedA = bankBuffers[0].getSample(channel, sample);
+                const float processedB = bankBuffers[1].getSample(channel, sample);
+                const float processed = processedA * gainA * bankGainA + processedB * gainB * bankGainB;
+                const float output = processed * wet + dryBuffer.getSample(channel, sample) * dry;
+                buffer.setSample(channel, sample, std::isfinite(output) ? output : dryBuffer.getSample(channel, sample));
+            }
+        }
+    }
+    // If a host sends an unexpectedly oversized block, leave it untouched rather than
+    // allocating scratch memory on the real-time thread.
+
+    for (int channel = 0; channel < meterChannels; ++channel)
+    {
+        const float* samples = buffer.getReadPointer(channel);
+        float peak = 0.0f;
+        for (int sample = 0; sample < numSamples; ++sample)
+            if (std::isfinite(samples[sample])) peak = juce::jmax(peak, std::abs(samples[sample]));
+        outputPeak[(size_t) channel].store(peak, std::memory_order_relaxed);
+    }
+    if (meterChannels < 2) outputPeak[1].store(0.0f, std::memory_order_relaxed);
+}
+
+float DYNAQAudioProcessor::getBandMagnitudeDb(int band, float frequencyHz) const
+{
+    if (band < 0 || band >= bandCount) return 0.0f;
+    const int bank = getActiveAB();
+    struct ResponseCache
+    {
+        std::array<std::array<std::array<Coefficients::Ptr, 2>, bandCount>, 2> coefficients;
+        std::array<std::array<float, bandCount>, 2> frequency {}, gain {}, q {};
+        std::array<std::array<int, bandCount>, 2> type {}, slope {};
+        std::array<double, 2> sampleRate {};
+        ResponseCache()
+        {
+            for (int bankIndex = 0; bankIndex < 2; ++bankIndex)
+            {
+                frequency[(size_t) bankIndex].fill(-1.0f); gain[(size_t) bankIndex].fill(std::numeric_limits<float>::quiet_NaN());
+                q[(size_t) bankIndex].fill(-1.0f); type[(size_t) bankIndex].fill(-1); slope[(size_t) bankIndex].fill(-1);
+            }
+            sampleRate.fill(0.0);
+        }
+    };
+    static thread_local ResponseCache cache;
+    const auto s = (size_t) bank, b = (size_t) band;
+    const float f = getBandFrequencyForBank(bank, band), g = getBandGainForBank(bank, band), qValue = getBandQForBank(bank, band);
+    const int filterType = getBandTypeForBank(bank, band), filterSlope = getBandSlopeForBank(bank, band);
+    if (cache.sampleRate[s] != currentSampleRate || cache.frequency[s][b] != f || cache.gain[s][b] != g
+        || cache.q[s][b] != qValue || cache.type[s][b] != filterType || cache.slope[s][b] != filterSlope)
+    {
+        for (int stage = 0; stage < 2; ++stage) cache.coefficients[s][b][(size_t) stage] = makeBandCoefficients(bank, band, stage);
+        cache.frequency[s][b] = f; cache.gain[s][b] = g; cache.q[s][b] = qValue;
+        cache.type[s][b] = filterType; cache.slope[s][b] = filterSlope; cache.sampleRate[s] = currentSampleRate;
+    }
+    const int stages = ((filterType == 3 || filterType == 4) && filterSlope == 2) ? 2 : 1;
+    double magnitude = 1.0;
+    const double safeFrequency = juce::jlimit(1.0, currentSampleRate * 0.499, (double) frequencyHz);
+    for (int stage = 0; stage < stages; ++stage)
+        magnitude *= cache.coefficients[s][b][(size_t) stage]->getMagnitudeForFrequency(safeFrequency, currentSampleRate);
+    return (float) juce::Decibels::gainToDecibels(magnitude, -120.0);
+}
+
+void DYNAQAudioProcessor::setParameterValue(const juce::String& id, float normalisedValue)
+{
+    if (auto* parameter = parameters.getParameter(id)) parameter->setValueNotifyingHost(juce::jlimit(0.0f, 1.0f, normalisedValue));
+}
+float DYNAQAudioProcessor::getOutputGainForBank(int bank) const
+{
+    return parameters.getRawParameterValue(bank == 0 ? "outputGain" : "outputGainB")->load();
+}
+void DYNAQAudioProcessor::setOutputGain(float gainDb)
+{
+    const auto id = getActiveAB() == 0 ? juce::String("outputGain") : juce::String("outputGainB");
+    auto* parameter = parameters.getParameter(id);
+    parameter->setValueNotifyingHost(parameters.getParameterRange(id).convertTo0to1(juce::jlimit(-24.0f, 24.0f, gainDb)));
+}
+float DYNAQAudioProcessor::getOutputGain() const { return getOutputGainForBank(getActiveAB()); }
+float DYNAQAudioProcessor::getInputPeak(int channel) const { return channel >= 0 && channel < 2 ? inputPeak[(size_t) channel].load(std::memory_order_relaxed) : 0.0f; }
+float DYNAQAudioProcessor::getOutputPeak(int channel) const { return channel >= 0 && channel < 2 ? outputPeak[(size_t) channel].load(std::memory_order_relaxed) : 0.0f; }
+
+void DYNAQAudioProcessor::setBandFrequency(int band, float value)
+{
+    if (band >= 0 && band < bandCount) { const auto id = parameterKey(getActiveAB(), band, "freq"); setParameterValue(id, parameters.getParameterRange(id).convertTo0to1(value)); }
+}
+void DYNAQAudioProcessor::setBandGain(int band, float value)
+{
+    if (band >= 0 && band < bandCount) { const auto id = parameterKey(getActiveAB(), band, "gain"); setParameterValue(id, parameters.getParameterRange(id).convertTo0to1(value)); }
+}
+void DYNAQAudioProcessor::setBandQ(int band, float value)
+{
+    if (band >= 0 && band < bandCount) { const auto id = parameterKey(getActiveAB(), band, "q"); setParameterValue(id, parameters.getParameterRange(id).convertTo0to1(value)); }
+}
+void DYNAQAudioProcessor::setBandType(int band, int value)
+{
+    if (band >= 0 && band < bandCount) { const auto id = parameterKey(getActiveAB(), band, "type"); setParameterValue(id, parameters.getParameterRange(id).convertTo0to1((float) juce::jlimit(0, filterTypeNames.size() - 1, value))); }
+}
+void DYNAQAudioProcessor::setBandSlope(int band, int value)
+{
+    if (band >= 0 && band < bandCount) { const auto id = parameterKey(getActiveAB(), band, "slope"); setParameterValue(id, parameters.getParameterRange(id).convertTo0to1((float) juce::jlimit(0, 2, value))); }
+}
+float DYNAQAudioProcessor::getBandFrequency(int band) const { return band >= 0 && band < bandCount ? getBandFrequencyForBank(getActiveAB(), band) : 1000.0f; }
+float DYNAQAudioProcessor::getBandGain(int band) const { return band >= 0 && band < bandCount ? getBandGainForBank(getActiveAB(), band) : 0.0f; }
+float DYNAQAudioProcessor::getBandQ(int band) const { return band >= 0 && band < bandCount ? getBandQForBank(getActiveAB(), band) : 0.707f; }
+int DYNAQAudioProcessor::getBandType(int band) const { return band >= 0 && band < bandCount ? getBandTypeForBank(getActiveAB(), band) : 0; }
+int DYNAQAudioProcessor::getBandSlope(int band) const { return band >= 0 && band < bandCount ? getBandSlopeForBank(getActiveAB(), band) : 1; }
+bool DYNAQAudioProcessor::getBandEnabled(int band) const { return band >= 0 && band < bandCount && getBandEnabledForBank(getActiveAB(), band); }
+void DYNAQAudioProcessor::setBandEnabled(int band, bool enabled)
+{
+    if (band >= 0 && band < bandCount) setParameterValue(parameterKey(getActiveAB(), band, "on"), enabled ? 1.0f : 0.0f);
+}
+
+void DYNAQAudioProcessor::selectAB(int slot) { activeAB.store(juce::jlimit(0, 1, slot), std::memory_order_release); }
+
+void DYNAQAudioProcessor::copyAB(int sourceSlot, int destinationSlot)
+{
+    sourceSlot = juce::jlimit(0, 1, sourceSlot);
+    destinationSlot = juce::jlimit(0, 1, destinationSlot);
+    if (sourceSlot == destinationSlot) return;
+    const auto sourceOutputId = sourceSlot == 0 ? juce::String("outputGain") : juce::String("outputGainB");
+    const auto destinationOutputId = destinationSlot == 0 ? juce::String("outputGain") : juce::String("outputGainB");
+    if (auto* sourceOutput = parameters.getParameter(sourceOutputId)) setParameterValue(destinationOutputId, sourceOutput->getValue());
+    const juce::String suffixes[] = { "on", "type", "slope", "freq", "gain", "q" };
+    for (int band = 0; band < bandCount; ++band)
+        for (const auto& suffix : suffixes)
+        {
+            const auto sourceId = parameterKey(sourceSlot, band, suffix);
+            const auto destinationId = parameterKey(destinationSlot, band, suffix);
+            if (auto* source = parameters.getParameter(sourceId)) setParameterValue(destinationId, source->getValue());
+        }
+}
+
+void DYNAQAudioProcessor::getStateInformation(juce::MemoryBlock& dest)
+{
+    juce::ValueTree root("DYNAQ_PLUGIN_STATE");
+    root.addChild(parameters.copyState(), -1, nullptr);
+    root.setProperty("activeAB", getActiveAB(), nullptr);
+    root.setProperty("bypass", getBypass(), nullptr);
+    if (auto xml = root.createXml()) copyXmlToBinary(*xml, dest);
+}
+
+void DYNAQAudioProcessor::setStateInformation(const void* data, int size)
+{
+    std::unique_ptr<juce::XmlElement> xml(getXmlFromBinary(data, size));
+    if (!xml) return;
+    const auto incoming = juce::ValueTree::fromXml(*xml);
+    if (!incoming.isValid()) return;
+
+    auto loadLegacySnapshot = [this](const juce::ValueTree& oldState, int bank)
+    {
+        if (!oldState.isValid()) return;
+        for (int i = 0; i < oldState.getNumChildren(); ++i)
+        {
+            const auto node = oldState.getChild(i);
+            if (!node.hasProperty("id") || !node.hasProperty("value")) continue;
+            const juce::String oldId = node.getProperty("id").toString();
+            if (oldId.endsWith("B")) continue;
+            const auto newId = oldId == "outputGain" ? (bank == 0 ? juce::String("outputGain") : juce::String("outputGainB"))
+                                                      : (bank == 0 ? oldId : oldId + "B");
+            if (auto* parameter = parameters.getParameter(newId))
+            {
+                // APVTS ValueTree parameter values are stored in the parameter's
+                // denormalised units. setValueNotifyingHost expects 0..1, so convert
+                // using the destination parameter's range before applying the value.
+                const float denormalisedValue = (float) node.getProperty("value");
+                const float normalisedValue = parameters.getParameterRange(newId).convertTo0to1(denormalisedValue);
+                parameter->setValueNotifyingHost(juce::jlimit(0.0f, 1.0f, normalisedValue));
+            }
+        }
+    };
+
+    if (incoming.getType() == parameters.state.getType())
+    {
+        parameters.replaceState(incoming.createCopy());
+        copyAB(0, 1);
+        activeAB.store(0, std::memory_order_relaxed);
+        bypass.store(false, std::memory_order_relaxed);
+        return;
+    }
+    if (incoming.getType() != juce::Identifier("DYNAQ_PLUGIN_STATE")) return;
+
+    bool foundParameterState = false;
+    bool containsBankBParameters = false;
+    for (int i = 0; i < incoming.getNumChildren(); ++i)
+    {
+        const auto child = incoming.getChild(i);
+        if (child.getType() == parameters.state.getType())
+        {
+            parameters.replaceState(child.createCopy());
+            foundParameterState = true;
+            for (int parameterIndex = 0; parameterIndex < child.getNumChildren(); ++parameterIndex)
+            {
+                const auto parameterNode = child.getChild(parameterIndex);
+                if (parameterNode.hasProperty("id") && parameterNode.getProperty("id").toString().endsWith("B"))
+                {
+                    containsBankBParameters = true;
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    if (!foundParameterState) return;
+
+    bool foundSnapshot[2] = { false, false };
+    for (int i = 0; i < incoming.getNumChildren(); ++i)
+    {
+        const auto child = incoming.getChild(i);
+        if (child.getType() == juce::Identifier("AB_SLOT"))
+        {
+            const int slot = (int) child.getProperty("index", -1);
+            if (slot >= 0 && slot < 2 && child.getNumChildren() > 0)
+            {
+                loadLegacySnapshot(child.getChild(0), slot);
+                foundSnapshot[slot] = true;
+            }
+        }
+    }
+    if (!foundSnapshot[0] && !foundSnapshot[1] && !containsBankBParameters) copyAB(0, 1);
+    else if (foundSnapshot[0] && !foundSnapshot[1]) loadLegacySnapshot(parameters.copyState(), 1);
+    else if (!foundSnapshot[0] && foundSnapshot[1]) loadLegacySnapshot(parameters.copyState(), 0);
+
+    activeAB.store(juce::jlimit(0, 1, (int) incoming.getProperty("activeAB", 0)), std::memory_order_relaxed);
+    bypass.store((bool) incoming.getProperty("bypass", false), std::memory_order_relaxed);
+}
+
+juce::AudioProcessorEditor* DYNAQAudioProcessor::createEditor() { return new DYNAQAudioProcessorEditor(*this); }
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new DYNAQAudioProcessor(); }
