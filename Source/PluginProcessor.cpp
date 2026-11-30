@@ -18,6 +18,27 @@ DYNAQAudioProcessor::DYNAQAudioProcessor()
                                       .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
       parameters(*this, nullptr, "DYNAQ_STATE", createParameterLayout())
 {
+    outputGainParameters[0] = parameters.getRawParameterValue("outputGain");
+    outputGainParameters[1] = parameters.getRawParameterValue("outputGainB");
+
+    for (int bank = 0; bank < 2; ++bank)
+        for (int band = 0; band < bandCount; ++band)
+        {
+            auto& p = bandParameters[(size_t) bank][(size_t) band];
+            p.enabled = parameters.getRawParameterValue(parameterKey(bank, band, "on"));
+            p.type = parameters.getRawParameterValue(parameterKey(bank, band, "type"));
+            p.slope = parameters.getRawParameterValue(parameterKey(bank, band, "slope"));
+            p.frequency = parameters.getRawParameterValue(parameterKey(bank, band, "freq"));
+            p.gain = parameters.getRawParameterValue(parameterKey(bank, band, "gain"));
+            p.q = parameters.getRawParameterValue(parameterKey(bank, band, "q"));
+            p.dynamicEnabled = parameters.getRawParameterValue(parameterKey(bank, band, "dynOn"));
+            p.dynamicThreshold = parameters.getRawParameterValue(parameterKey(bank, band, "dynThreshold"));
+            p.dynamicRange = parameters.getRawParameterValue(parameterKey(bank, band, "dynRange"));
+            p.dynamicAttack = parameters.getRawParameterValue(parameterKey(bank, band, "dynAttack"));
+            p.dynamicRelease = parameters.getRawParameterValue(parameterKey(bank, band, "dynRelease"));
+            p.dynamicDirection = parameters.getRawParameterValue(parameterKey(bank, band, "dynDirection"));
+        }
+
     for (auto& value : analyserSpectrumDb) value.store(-90.0f, std::memory_order_relaxed);
     for (int channel = 0; channel < 2; ++channel)
     {
@@ -128,12 +149,12 @@ void DYNAQAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     updateFilters();
 }
 
-float DYNAQAudioProcessor::getBandFrequencyForBank(int bank, int band) const { return parameters.getRawParameterValue(parameterKey(bank, band, "freq"))->load(); }
-float DYNAQAudioProcessor::getBandGainForBank(int bank, int band) const { return parameters.getRawParameterValue(parameterKey(bank, band, "gain"))->load(); }
-float DYNAQAudioProcessor::getBandQForBank(int bank, int band) const { return parameters.getRawParameterValue(parameterKey(bank, band, "q"))->load(); }
-int DYNAQAudioProcessor::getBandTypeForBank(int bank, int band) const { return juce::roundToInt(parameters.getRawParameterValue(parameterKey(bank, band, "type"))->load()); }
-int DYNAQAudioProcessor::getBandSlopeForBank(int bank, int band) const { return juce::roundToInt(parameters.getRawParameterValue(parameterKey(bank, band, "slope"))->load()); }
-bool DYNAQAudioProcessor::getBandEnabledForBank(int bank, int band) const { return parameters.getRawParameterValue(parameterKey(bank, band, "on"))->load() > 0.5f; }
+float DYNAQAudioProcessor::getBandFrequencyForBank(int bank, int band) const { return bandParameters[(size_t) bank][(size_t) band].frequency->load(std::memory_order_relaxed); }
+float DYNAQAudioProcessor::getBandGainForBank(int bank, int band) const { return bandParameters[(size_t) bank][(size_t) band].gain->load(std::memory_order_relaxed); }
+float DYNAQAudioProcessor::getBandQForBank(int bank, int band) const { return bandParameters[(size_t) bank][(size_t) band].q->load(std::memory_order_relaxed); }
+int DYNAQAudioProcessor::getBandTypeForBank(int bank, int band) const { return juce::roundToInt(bandParameters[(size_t) bank][(size_t) band].type->load(std::memory_order_relaxed)); }
+int DYNAQAudioProcessor::getBandSlopeForBank(int bank, int band) const { return juce::roundToInt(bandParameters[(size_t) bank][(size_t) band].slope->load(std::memory_order_relaxed)); }
+bool DYNAQAudioProcessor::getBandEnabledForBank(int bank, int band) const { return bandParameters[(size_t) bank][(size_t) band].enabled->load(std::memory_order_relaxed) > 0.5f; }
 
 DYNAQAudioProcessor::Coefficients::Ptr DYNAQAudioProcessor::makeBandCoefficients(int bank, int band, int stage) const
 {
@@ -348,13 +369,9 @@ void DYNAQAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
             {
                 const auto b = (size_t) band;
                 const auto s = (size_t) bank;
-                const auto key = [this, bank, band](const juce::String& suffix)
-                {
-                    return parameterKey(bank, band, suffix);
-                };
-
+                const auto& p = bandParameters[s][b];
                 const bool dynamicOn =
-                    parameters.getRawParameterValue(key("dynOn"))->load() > 0.5f;
+                    p.dynamicEnabled->load(std::memory_order_relaxed) > 0.5f;
 
                 if (!dynamicOn)
                 {
@@ -364,10 +381,10 @@ void DYNAQAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                     continue;
                 }
 
-                const float attackMs = juce::jmax(
-                    0.1f, parameters.getRawParameterValue(key("dynAttack"))->load());
-                const float releaseMs = juce::jmax(
-                    10.0f, parameters.getRawParameterValue(key("dynRelease"))->load());
+                const float attackMs =
+                    juce::jmax(0.1f, p.dynamicAttack->load(std::memory_order_relaxed));
+                const float releaseMs =
+                    juce::jmax(10.0f, p.dynamicRelease->load(std::memory_order_relaxed));
 
                 const float sampleRate = (float) currentSampleRate;
                 const float attackCoefficient =
@@ -416,22 +433,18 @@ void DYNAQAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
             const auto s = (size_t) bank;
 
             float dynamicGainDb = 0.0f;
-            const auto key = [this, bank, band](const juce::String& suffix)
-            {
-                return parameterKey(bank, band, suffix);
-            };
-
+            const auto& p = bandParameters[s][b];
             const bool dynamicOn =
-                parameters.getRawParameterValue(key("dynOn"))->load() > 0.5f;
+                p.dynamicEnabled->load(std::memory_order_relaxed) > 0.5f;
 
             if (dynamicOn)
             {
                 const float thresholdDb =
-                    parameters.getRawParameterValue(key("dynThreshold"))->load();
+                    p.dynamicThreshold->load(std::memory_order_relaxed);
                 const float rangeDb =
-                    parameters.getRawParameterValue(key("dynRange"))->load();
+                    p.dynamicRange->load(std::memory_order_relaxed);
                 const int direction =
-                    (int) parameters.getRawParameterValue(key("dynDirection"))->load();
+                    (int) p.dynamicDirection->load(std::memory_order_relaxed);
 
                 const float detectorRms =
                     std::sqrt(juce::jmax(0.0f, detectorEnvelope[s][b]));
@@ -603,7 +616,7 @@ void DYNAQAudioProcessor::setParameterValue(const juce::String& id, float normal
 }
 float DYNAQAudioProcessor::getOutputGainForBank(int bank) const
 {
-    return parameters.getRawParameterValue(bank == 0 ? "outputGain" : "outputGainB")->load();
+    return outputGainParameters[(size_t) bank]->load(std::memory_order_relaxed);
 }
 void DYNAQAudioProcessor::setOutputGain(float gainDb)
 {

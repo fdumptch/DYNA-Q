@@ -70,6 +70,25 @@ public:
 private:
     using Filter = juce::dsp::IIR::Filter<float>;
     using Coefficients = juce::dsp::IIR::Coefficients<float>;
+
+    struct BandParameterPointers
+    {
+        std::atomic<float>* enabled = nullptr;
+        std::atomic<float>* type = nullptr;
+        std::atomic<float>* slope = nullptr;
+        std::atomic<float>* frequency = nullptr;
+        std::atomic<float>* gain = nullptr;
+        std::atomic<float>* q = nullptr;
+        std::atomic<float>* dynamicEnabled = nullptr;
+        std::atomic<float>* dynamicThreshold = nullptr;
+        std::atomic<float>* dynamicRange = nullptr;
+        std::atomic<float>* dynamicAttack = nullptr;
+        std::atomic<float>* dynamicRelease = nullptr;
+        std::atomic<float>* dynamicDirection = nullptr;
+    };
+
+    std::array<std::array<BandParameterPointers, bandCount>, 2> bandParameters {};
+    std::array<std::atomic<float>*, 2> outputGainParameters {};
     // [bank][band][channel][stage]
     std::array<std::array<std::array<std::array<Filter, 2>, 2>, bandCount>, 2> filters;
     // Independent detector filters: [bank][band][channel].
