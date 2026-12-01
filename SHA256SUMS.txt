@@ -1,0 +1,2 @@
+7a9fcef735057ecb0679fecdc3e5d2d89dff98befc4fe1e6fa313cbd95194591  DYNA-Q-macOS-Universal-AU.zip
+5f9cc2bd8f7a077c6b7cbaba16c3ec35445d113067af97f81598e280f96e744a  DYNA-Q-macOS-Universal-VST3.zip
