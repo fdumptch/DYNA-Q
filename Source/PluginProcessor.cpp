@@ -125,6 +125,22 @@ void DYNAQAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
             smoother.reset(sampleRate, 0.01);
             smoother.setCurrentAndTargetValue(0.0f);
         }
+        for (int band = 0; band < bandCount; ++band)
+        {
+            const auto b = (size_t) band;
+            const float frequency = juce::jmax(10.0f, getBandFrequencyForBank(bank, band));
+            const float gain = getBandGainForBank(bank, band);
+            const float qValue = juce::jmax(0.1f, getBandQForBank(bank, band));
+
+            frequencyLogSmoothed[(size_t) bank][b].reset(sampleRate, 0.02);
+            frequencyLogSmoothed[(size_t) bank][b].setCurrentAndTargetValue(std::log2(frequency));
+
+            gainSmoothed[(size_t) bank][b].reset(sampleRate, 0.02);
+            gainSmoothed[(size_t) bank][b].setCurrentAndTargetValue(gain);
+
+            qLogSmoothed[(size_t) bank][b].reset(sampleRate, 0.02);
+            qLogSmoothed[(size_t) bank][b].setCurrentAndTargetValue(std::log2(qValue));
+        }
         const std::array<float, 6> identity { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
         for (auto& band : filters[(size_t) bank])
             for (auto& channel : band)
@@ -181,15 +197,13 @@ DYNAQAudioProcessor::Coefficients::Ptr DYNAQAudioProcessor::makeBandCoefficients
 }
 
 
-std::array<float, 6> DYNAQAudioProcessor::makeBandCoefficientArray(int bank, int band, int stage, float gainDb) const
+std::array<float, 6> DYNAQAudioProcessor::makeBandCoefficientArray(
+    int stage, float frequencyHz, float qValue, int type, int slope, float gainDb) const
 {
     using ArrayCoeffs = juce::dsp::IIR::ArrayCoefficients<float>;
 
-    const float frequency = juce::jlimit(10.0f, float(currentSampleRate * 0.49), getBandFrequencyForBank(bank, band));
+    const float frequency = juce::jlimit(10.0f, float(currentSampleRate * 0.49), frequencyHz);
     const float gain = gainDb;
-    const float qValue = getBandQForBank(bank, band);
-    const int type = getBandTypeForBank(bank, band);
-    const int slope = getBandSlopeForBank(bank, band);
 
     // Keep every filter at order two. First-order responses are padded with
     // zero second-order terms, so changing slope never changes filter order.
@@ -254,16 +268,9 @@ void DYNAQAudioProcessor::updateFilters()
 
             if (eqChanged)
             {
-                for (int stage = 0; stage < 2; ++stage)
-                {
-                    const auto values = makeBandCoefficientArray(bank, band, stage, g);
-                    for (auto& channel : filters[s][b])
-                    {
-                        auto& coefficients = channel[(size_t) stage].coefficients;
-                        jassert(coefficients != nullptr);
-                        *coefficients = values;
-                    }
-                }
+                frequencyLogSmoothed[s][b].setTargetValue(std::log2(juce::jmax(10.0f, f)));
+                gainSmoothed[s][b].setTargetValue(g);
+                qLogSmoothed[s][b].setTargetValue(std::log2(juce::jmax(0.1f, qValue)));
 
                 lastFrequency[s][b] = f;
                 lastGain[s][b] = g;
@@ -363,82 +370,36 @@ void DYNAQAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         for (int channel = 0; channel < channels; ++channel) dryBuffer.copyFrom(channel, 0, buffer, channel, 0, numSamples);
         updateFilters();
 
-        // Dynamic detector analysis: reads dry input and never alters audio.
+        // Process each band in short sections so coefficient changes are smoothed.
+        constexpr int coefficientUpdateSamples = 8;
+
         for (int bank = 0; bank < 2; ++bank)
+        {
+            auto& work = bankBuffers[(size_t) bank];
+
+            for (int channel = 0; channel < channels; ++channel)
+                work.copyFrom(channel, 0, dryBuffer, channel, 0, numSamples);
+
+            juce::dsp::AudioBlock<float> fullBlock(work);
+
             for (int band = 0; band < bandCount; ++band)
             {
                 const auto b = (size_t) band;
-                const auto s = (size_t) bank;
-                const auto& p = bandParameters[s][b];
+                const auto bankIndex = (size_t) bank;
+                const auto& p = bandParameters[bankIndex][b];
+
+                const int type = getBandTypeForBank(bank, band);
+                const int slope = getBandSlopeForBank(bank, band);
+                const bool bandEnabled = getBandEnabledForBank(bank, band);
+
                 const bool dynamicOn =
-                    p.dynamicEnabled->load(std::memory_order_relaxed) > 0.5f;
+                    type == 0 && p.dynamicEnabled->load(std::memory_order_relaxed) > 0.5f;
 
-                if (!dynamicOn)
-                {
-                    detectorEnvelope[s][b] = 0.0f;
-                    for (auto& detector : detectorFilters[s][b])
-                        detector.reset();
-                    continue;
-                }
-
-                const float attackMs =
-                    juce::jmax(0.1f, p.dynamicAttack->load(std::memory_order_relaxed));
-                const float releaseMs =
-                    juce::jmax(10.0f, p.dynamicRelease->load(std::memory_order_relaxed));
-
-                const float sampleRate = (float) currentSampleRate;
-                const float attackCoefficient =
-                    std::exp(-1.0f / (0.001f * attackMs * sampleRate));
-                const float releaseCoefficient =
-                    std::exp(-1.0f / (0.001f * releaseMs * sampleRate));
-
-                float envelope = detectorEnvelope[s][b];
+                float detectorEnvelopeValue = detectorEnvelope[bankIndex][b];
+                float attackCoefficient = 1.0f;
+                float releaseCoefficient = 1.0f;
                 const int detectorChannels = juce::jmin(2, channels);
 
-                // Smooth detector power; its square root is the RMS level.
-                for (int sample = 0; sample < numSamples; ++sample)
-                {
-                    float linkedPower = 0.0f;
-
-                    for (int channel = 0; channel < detectorChannels; ++channel)
-                    {
-                        const float input = dryBuffer.getSample(channel, sample);
-                        const float safeInput = std::isfinite(input) ? input : 0.0f;
-                        const float detected =
-                            detectorFilters[s][b][(size_t) channel].processSample(safeInput);
-
-                        if (std::isfinite(detected))
-                            linkedPower = juce::jmax(linkedPower, detected * detected);
-                    }
-
-                    const float coefficient =
-                        linkedPower > envelope ? attackCoefficient : releaseCoefficient;
-
-                    envelope = coefficient * envelope
-                             + (1.0f - coefficient) * linkedPower;
-                }
-
-                detectorEnvelope[s][b] = std::isfinite(envelope) ? envelope : 0.0f;
-            }
-
-        // Apply dynamic gain to Bell filters after detector analysis.
-// The detector envelope already provides attack and release smoothing.
-    for (int bank = 0; bank < 2; ++bank)
-        for (int band = 0; band < bandCount; ++band)
-        {
-            if (getBandTypeForBank(bank, band) != 0)
-                continue;
-
-            const auto b = (size_t) band;
-            const auto s = (size_t) bank;
-
-            float dynamicGainDb = 0.0f;
-            const auto& p = bandParameters[s][b];
-            const bool dynamicOn =
-                p.dynamicEnabled->load(std::memory_order_relaxed) > 0.5f;
-
-            if (dynamicOn)
-            {
                 const float thresholdDb =
                     p.dynamicThreshold->load(std::memory_order_relaxed);
                 const float rangeDb =
@@ -446,63 +407,132 @@ void DYNAQAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                 const int direction =
                     (int) p.dynamicDirection->load(std::memory_order_relaxed);
 
-                const float detectorRms =
-                    std::sqrt(juce::jmax(0.0f, detectorEnvelope[s][b]));
-                const float detectorDb =
-                    juce::Decibels::gainToDecibels(detectorRms, -100.0f);
-                const float amountDb =
-                    juce::jlimit(0.0f, rangeDb, detectorDb - thresholdDb);
+                if (dynamicOn)
+                {
+                    const float attackMs =
+                        juce::jmax(0.1f, p.dynamicAttack->load(std::memory_order_relaxed));
+                    const float releaseMs =
+                        juce::jmax(10.0f, p.dynamicRelease->load(std::memory_order_relaxed));
+                    const float sampleRate = (float) currentSampleRate;
 
-                // Direction 0 is downward; direction 1 is upward.
-                dynamicGainDb = direction == 0 ? -amountDb : amountDb;
-            }
+                    attackCoefficient =
+                        std::exp(-1.0f / (0.001f * attackMs * sampleRate));
+                    releaseCoefficient =
+                        std::exp(-1.0f / (0.001f * releaseMs * sampleRate));
+                }
+                else
+                {
+                    detectorEnvelopeValue = 0.0f;
+                    detectorEnvelope[bankIndex][b] = 0.0f;
+                    for (auto& detector : detectorFilters[bankIndex][b])
+                        detector.reset();
+                }
 
-            auto& gainSmoother = dynamicGainSmoothed[s][b];
-            gainSmoother.setTargetValue(dynamicGainDb);
-            const float smoothedDynamicGainDb = gainSmoother.skip(numSamples);
-            dynamicGainDisplay[s][b].store(smoothedDynamicGainDb, std::memory_order_relaxed);
+                auto& dynamicSmoother = dynamicGainSmoothed[bankIndex][b];
+                auto& frequencySmoother = frequencyLogSmoothed[bankIndex][b];
+                auto& staticGainSmoother = gainSmoothed[bankIndex][b];
+                auto& qSmoother = qLogSmoothed[bankIndex][b];
 
-            const float effectiveGainDb =
-                getBandGainForBank(bank, band) + smoothedDynamicGainDb;
+                for (int offset = 0; offset < numSamples; offset += coefficientUpdateSamples)
+                {
+                    const int count = juce::jmin(coefficientUpdateSamples, numSamples - offset);
 
-            const auto values =
-                makeBandCoefficientArray(bank, band, 0, effectiveGainDb);
+                    // Update the detector from the matching dry-input section.
+                    // This keeps dynamic gain independent of the host block size.
+                    if (dynamicOn)
+                    {
+                        for (int sample = offset; sample < offset + count; ++sample)
+                        {
+                            float linkedPower = 0.0f;
 
-            for (auto& channel : filters[s][b])
-            {
-                auto& coefficients = channel[0].coefficients;
-                jassert(coefficients != nullptr);
-                *coefficients = values;
-            }
-        }
+                            for (int channel = 0; channel < detectorChannels; ++channel)
+                            {
+                                const float input = dryBuffer.getSample(channel, sample);
+                                const float safeInput = std::isfinite(input) ? input : 0.0f;
+                                const float detected =
+                                    detectorFilters[bankIndex][b][(size_t) channel]
+                                        .processSample(safeInput);
 
-for (int bank = 0; bank < 2; ++bank)
-        {
-            auto& work = bankBuffers[(size_t) bank];
-            for (int channel = 0; channel < channels; ++channel) work.copyFrom(channel, 0, dryBuffer, channel, 0, numSamples);
-            juce::dsp::AudioBlock<float> fullBlock(work);
-            auto block = fullBlock.getSubBlock(0, (size_t) numSamples);
-            for (int band = 0; band < bandCount; ++band)
-                if (getBandEnabledForBank(bank, band))
+                                if (std::isfinite(detected))
+                                    linkedPower = juce::jmax(linkedPower, detected * detected);
+                            }
+
+                            const float coefficient =
+                                linkedPower > detectorEnvelopeValue
+                                    ? attackCoefficient : releaseCoefficient;
+
+                            detectorEnvelopeValue =
+                                coefficient * detectorEnvelopeValue
+                                + (1.0f - coefficient) * linkedPower;
+                        }
+
+                        detectorEnvelope[bankIndex][b] =
+                            std::isfinite(detectorEnvelopeValue)
+                                ? detectorEnvelopeValue : 0.0f;
+
+                        const float detectorRms =
+                            std::sqrt(juce::jmax(0.0f, detectorEnvelopeValue));
+                        const float detectorDb =
+                            juce::Decibels::gainToDecibels(detectorRms, -100.0f);
+                        const float amountDb =
+                            juce::jlimit(0.0f, rangeDb, detectorDb - thresholdDb);
+                        const float dynamicGainDb =
+                            direction == 0 ? -amountDb : amountDb;
+
+                        dynamicSmoother.setTargetValue(dynamicGainDb);
+                    }
+                    else
+                    {
+                        dynamicSmoother.setTargetValue(0.0f);
+                    }
+
+                    const float frequency = std::exp2(frequencySmoother.skip(count));
+                    const float staticGainDb = staticGainSmoother.skip(count);
+                    const float qValue = std::exp2(qSmoother.skip(count));
+                    const float smoothedDynamicGainDb = dynamicSmoother.skip(count);
+
+                    dynamicGainDisplay[bankIndex][b].store(
+                        smoothedDynamicGainDb, std::memory_order_relaxed);
+
+                    const float effectiveGainDb = staticGainDb + smoothedDynamicGainDb;
+
+                    for (int stage = 0; stage < 2; ++stage)
+                    {
+                        const auto values = makeBandCoefficientArray(
+                            stage, frequency, qValue, type, slope, effectiveGainDb);
+
+                        for (auto& channelFilters : filters[bankIndex][b])
+                        {
+                            auto& coefficients = channelFilters[(size_t) stage].coefficients;
+                            jassert(coefficients != nullptr);
+                            *coefficients = values;
+                        }
+                    }
+
+                    if (!bandEnabled)
+                        continue;
+
+                    auto chunkBlock = fullBlock.getSubBlock((size_t) offset, (size_t) count);
+
                     for (int channel = 0; channel < channels; ++channel)
                     {
-                        auto oneChannel = block.getSingleChannelBlock((size_t) channel);
+                        auto oneChannel = chunkBlock.getSingleChannelBlock((size_t) channel);
                         juce::dsp::ProcessContextReplacing<float> context(oneChannel);
-                        auto& firstStage = filters[(size_t) bank][(size_t) band][(size_t) channel][0];
-                        auto& secondStage = filters[(size_t) bank][(size_t) band][(size_t) channel][1];
+
+                        auto& firstStage = filters[bankIndex][b][(size_t) channel][0];
+                        auto& secondStage = filters[bankIndex][b][(size_t) channel][1];
+
                         firstStage.process(context);
-                        const bool usesSecondStage = (getBandTypeForBank(bank, band) == 3 || getBandTypeForBank(bank, band) == 4)
-                                                  && getBandSlopeForBank(bank, band) == 2;
+
+                        const bool usesSecondStage = (type == 3 || type == 4) && slope == 2;
                         if (usesSecondStage)
                             secondStage.process(context);
 
-                        // A pathological coefficient/state must never poison the output.
-                        // Restore the affected samples to the unprocessed input and clear
-                        // this band's history so the filter can recover on the next block.
                         auto* processed = work.getWritePointer(channel);
                         const auto* dry = dryBuffer.getReadPointer(channel);
                         bool filterFault = false;
-                        for (int sample = 0; sample < numSamples; ++sample)
+
+                        for (int sample = offset; sample < offset + count; ++sample)
                         {
                             const float value = processed[sample];
                             if (!std::isfinite(value) || std::abs(value) > 1.0e6f)
@@ -511,12 +541,15 @@ for (int bank = 0; bank < 2; ++bank)
                                 filterFault = true;
                             }
                         }
+
                         if (filterFault)
                         {
                             firstStage.reset();
                             secondStage.reset();
                         }
                     }
+                }
+            }
         }
 
         abMix.setTargetValue((float) getActiveAB());
@@ -718,12 +751,56 @@ void DYNAQAudioProcessor::copyAB(int sourceSlot, int destinationSlot)
         }
 }
 
+void DYNAQAudioProcessor::resetToFlat()
+{
+    auto setPlainValue = [this](const juce::String& id, float value)
+    {
+        setParameterValue(id, parameters.getParameterRange(id).convertTo0to1(value));
+    };
+
+    for (int bank = 0; bank < 2; ++bank)
+    {
+        setPlainValue(bank == 0 ? "outputGain" : "outputGainB", 0.0f);
+
+        for (int band = 0; band < bandCount; ++band)
+        {
+            const int defaultType = band == 0 ? 4 : (band == bandCount - 1 ? 3 : 0);
+            const float defaultFrequency =
+                juce::jlimit(20.0f, 20000.0f, 45.0f * std::pow(2.0f, float(band) * 1.25f));
+
+            setParameterValue(parameterKey(bank, band, "on"), 1.0f);
+            setPlainValue(parameterKey(bank, band, "type"), (float) defaultType);
+            setPlainValue(parameterKey(bank, band, "slope"), 1.0f);
+            setPlainValue(parameterKey(bank, band, "freq"), defaultFrequency);
+            setPlainValue(parameterKey(bank, band, "gain"), 0.0f);
+            setPlainValue(parameterKey(bank, band, "q"), 0.707f);
+
+            setParameterValue(parameterKey(bank, band, "dynOn"), 0.0f);
+            setPlainValue(parameterKey(bank, band, "dynThreshold"), -24.0f);
+            setPlainValue(parameterKey(bank, band, "dynRange"), 3.0f);
+            setPlainValue(parameterKey(bank, band, "dynAttack"), 10.0f);
+            setPlainValue(parameterKey(bank, band, "dynRelease"), 100.0f);
+            setPlainValue(parameterKey(bank, band, "dynDirection"), 0.0f);
+        }
+    }
+
+    setBypass(false);
+}
+
+void DYNAQAudioProcessor::setEditorSize(int width, int height)
+{
+    editorWidth.store(juce::jlimit(800, 1800, width), std::memory_order_relaxed);
+    editorHeight.store(juce::jlimit(680, 1400, height), std::memory_order_relaxed);
+}
+
 void DYNAQAudioProcessor::getStateInformation(juce::MemoryBlock& dest)
 {
     juce::ValueTree root("DYNAQ_PLUGIN_STATE");
     root.addChild(parameters.copyState(), -1, nullptr);
     root.setProperty("activeAB", getActiveAB(), nullptr);
     root.setProperty("bypass", getBypass(), nullptr);
+    root.setProperty("editorWidth", getEditorWidth(), nullptr);
+    root.setProperty("editorHeight", getEditorHeight(), nullptr);
     if (auto xml = root.createXml()) copyXmlToBinary(*xml, dest);
 }
 
@@ -789,6 +866,9 @@ void DYNAQAudioProcessor::setStateInformation(const void* data, int size)
         }
     }
     if (!foundParameterState) return;
+   if (incoming.hasProperty("editorWidth") && incoming.hasProperty("editorHeight"))
+       setEditorSize((int) incoming.getProperty("editorWidth"),
+                     (int) incoming.getProperty("editorHeight"));
 
     bool foundSnapshot[2] = { false, false };
     for (int i = 0; i < incoming.getNumChildren(); ++i)

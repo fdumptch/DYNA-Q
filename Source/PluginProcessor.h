@@ -60,12 +60,16 @@ public:
     float getOutputGain() const;
     void selectAB(int slot);
     void copyAB(int sourceSlot, int destinationSlot);
+    void resetToFlat();
     bool serviceABSwitch() { return false; } // Retained for compatibility with the editor timer.
     int getActiveAB() const { return activeAB.load(std::memory_order_relaxed); }
     void setBypass(bool shouldBypass) { bypass.store(shouldBypass, std::memory_order_relaxed); }
     bool getBypass() const { return bypass.load(std::memory_order_relaxed); }
     float getInputPeak(int channel) const;
     float getOutputPeak(int channel) const;
+    void setEditorSize(int width, int height);
+    int getEditorWidth() const { return editorWidth.load(std::memory_order_relaxed); }
+    int getEditorHeight() const { return editorHeight.load(std::memory_order_relaxed); }
 
 private:
     using Filter = juce::dsp::IIR::Filter<float>;
@@ -96,6 +100,9 @@ private:
     std::array<std::array<float, bandCount>, 2> detectorEnvelope {};
     std::array<std::array<std::atomic<float>, bandCount>, 2> dynamicGainDisplay {};
     std::array<std::array<juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear>, bandCount>, 2> dynamicGainSmoothed;
+    std::array<std::array<juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear>, bandCount>, 2> frequencyLogSmoothed;
+    std::array<std::array<juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear>, bandCount>, 2> gainSmoothed;
+    std::array<std::array<juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear>, bandCount>, 2> qLogSmoothed;
     std::array<std::array<float, bandCount>, 2> lastDetectorFrequency {}, lastDetectorQ {};
     std::array<std::array<float, bandCount>, 2> lastFrequency {}, lastGain {}, lastQ {};
     std::array<std::array<int, bandCount>, 2> lastType {}, lastSlope {};
@@ -109,6 +116,8 @@ private:
     juce::AudioBuffer<float> dryBuffer;
     std::atomic<int> activeAB { 0 };
     std::atomic<bool> bypass { false };
+    std::atomic<int> editorWidth { 1000 };
+    std::atomic<int> editorHeight { 760 };
 
     static constexpr int fftOrder = 14;
     static constexpr int fftSize = 1 << fftOrder;
@@ -123,7 +132,8 @@ private:
 
     void pushAnalyserSamples(const juce::AudioBuffer<float>& buffer);
     void updateFilters();
-    std::array<float, 6> makeBandCoefficientArray(int bank, int band, int stage, float gainDb) const;
+    std::array<float, 6> makeBandCoefficientArray(int stage, float frequencyHz, float qValue,
+                                                   int type, int slope, float gainDb) const;
     Coefficients::Ptr makeBandCoefficients(int bank, int band, int stage) const;
     float getOutputGainForBank(int bank) const;
     float getBandFrequencyForBank(int bank, int band) const;
